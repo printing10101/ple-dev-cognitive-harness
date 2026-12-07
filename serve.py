@@ -2,13 +2,15 @@
 # Licensed under the Apache License, Version 2.0.
 
 """Plan-work-verify harness augmented with developmental cognitive-economics
-controls (BudgetGate, SlotMemoryManager, and DomainPolarizer).
+controls (BudgetGate, SlotMemoryManager, DomainPolarizer), deterministic
+execution pre-check, and task MCP server integration.
 """
 
 import asyncio
 import json
 import os
 import re
+from typing import Any
 
 import harness
 import openai
@@ -46,6 +48,8 @@ PLAN_SHARE = 0.1
 CHECK_SHARE = 0.25
 MIN_STEP_SEC = 120
 MAX_FIX_ROUNDS = 2
+DIRECT_MCP_CHARS = 12_000
+MAX_TOOLS = 64
 
 client = openai.AsyncOpenAI(max_retries=5, timeout=1800)
 
@@ -53,19 +57,22 @@ PLANNER = (
     "You plan an engineering task that another engineer will carry out in a"
     " Linux container with no internet access. Inspect the task's files with"
     " your tools (bash starts in {workdir}), but do not create or change any"
-    " file. Then reply with the plan: each deliverable with its exact path and"
-    " format, what it must contain, the data and method to use, and how to"
-    " check it."
+    " file.{mcp_note} Then reply with the plan: each deliverable with its"
+    " exact path and format, what it must contain, the data and method to use,"
+    " and how to check it."
 )
 
 WORKER = (
     "You are an expert engineer working on a task in a Linux container with no"
     " internet access. Your tools act inside it, and bash starts in {workdir}."
-    " A plan for the task follows it; use it, and correct it where the files"
-    " show it is wrong. Compute with code, not by hand. Write each deliverable"
-    " exactly where and in the format the task asks, then open it again to"
-    " check it. When you are done, reply without calling a tool: a short"
-    " summary of each deliverable, where it is, and the key results."
+    "{mcp_note} A plan for the task follows; use it, and correct it where the"
+    " files show it is wrong. Compute with code, not by hand. Write each"
+    " deliverable exactly where and in the format the task asks. If a"
+    " deliverable is a Python script (e.g. solution.py), make sure it uses"
+    " absolute paths or self-contained data and test running it from /tmp"
+    " (cd /tmp && python3 <script>) so it exits 0 cleanly. When you are done,"
+    " reply without calling a tool: a short summary of each deliverable, where"
+    " it is, and the key results."
 )
 
 VERIFIER = (
@@ -73,15 +80,16 @@ VERIFIER = (
     " task, the plan, and the engineer's summary of what was delivered. Open"
     " every deliverable with your tools (bash starts in {workdir}) and check it"
     " against the task: the path, the format, every part the task asks for, and"
-    " the key numbers, recomputed. Do not create or change any file. If"
-    " everything holds, reply with the single word PASS and nothing else."
-    " Otherwise reply with a numbered list of the gaps, each specific enough"
-    " to fix."
+    " the key numbers, recomputed. Actually execute any deliverable scripts"
+    " from /tmp using bash. Do not create or change any file. If everything"
+    " holds, reply with the single word PASS and nothing else. Otherwise reply"
+    " with a numbered list of the gaps, each specific enough to fix."
 )
 
 
-def tool(name, description, **params):
+def tool(name, description, required=None, **params):
   """Builds an OpenAI function-tool definition dictionary."""
+  req = list(params) if required is None else required
   return {
       "type": "function",
       "function": {
@@ -89,14 +97,17 @@ def tool(name, description, **params):
           "description": description,
           "parameters": {
               "type": "object",
-              "properties": {k: {"type": v} for k, v in params.items()},
-              "required": list(params),
+              "properties": {
+                  k: (v if isinstance(v, dict) else {"type": v})
+                  for k, v in params.items()
+              },
+              "required": req,
           },
       },
   }
 
 
-TOOLS = [
+BASE_TOOLS = [
     tool(
         "bash",
         "Run a bash command (120 s limit) and return its exit code and output.",
@@ -110,11 +121,146 @@ TOOLS = [
         content="string",
     ),
 ]
-READ_ONLY = TOOLS[:2]
+MCP_META_TOOLS = [
+    tool(
+        "mcp_find",
+        "Find task MCP tools matching a query and show their parameter schemas.",
+        ["query"],
+        query={"type": "string", "description": "Tool name or keywords."},
+    ),
+    tool(
+        "mcp_call",
+        "Invoke a task MCP tool by name.",
+        ["tool", "arguments"],
+        tool={"type": "string", "description": "Exact MCP tool name."},
+        arguments={"type": "object", "description": "JSON arguments."},
+    ),
+]
+
+
+class MCPServer(taskbridge.MCPClient):
+  """Client wrapper for a single task MCP server."""
+
+  def __init__(self, session: taskbridge.Session, spec: dict[str, Any]):
+    super().__init__(session, spec["url"], client="dev-cognitive-harness")
+    self.name = spec["name"]
+    self.tools: list[dict[str, Any]] = []
+
+  async def start(self) -> None:
+    await self.initialize()
+    self.tools = await self.list_tools()
+
+  async def call(self, name: str, arguments: dict[str, Any]) -> str:
+    result = await self.call_tool(name, arguments)
+    parts = []
+    content = (
+        result.get("content") if isinstance(result.get("content"), list) else []
+    )
+    for item in content:
+      kind = item.get("type") if isinstance(item, dict) else None
+      if kind == "text":
+        parts.append(str(item.get("text", "")))
+      elif kind in ("resource", "resource_link"):
+        parts.append(json.dumps(item)[:RESULT_CHARS])
+      else:
+        parts.append(f"[{kind or 'unknown'} content]")
+    if not parts and result.get("structuredContent") is not None:
+      parts.append(json.dumps(result["structuredContent"]))
+    text = "\n".join(parts) or "(no content)"
+    return f"error: {text}" if result.get("isError") else text
+
+
+class MCPRegistry:
+  """Discovers and routes MCP server tools for a task session."""
+
+  def __init__(self, session: taskbridge.Session) -> None:
+    self.session = session
+    self.tools_map: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
+    self.extra_functions: list[dict[str, Any]] = []
+    self.prompt_note: str = ""
+
+  async def connect(self) -> None:
+    for spec in self.session.mcp_servers:
+      server = MCPServer(self.session, spec)
+      try:
+        await server.start()
+      except (taskbridge.TaskError, RuntimeError, ValueError) as exc:
+        await self.session.log(f"MCP server {server.name} unavailable: {exc}")
+        continue
+      for t in server.tools:
+        raw_name = re.sub(r"[^A-Za-z0-9_-]", "_", f"{server.name}__{t['name']}")
+        name = raw_name
+        idx = 2
+        while name in self.tools_map:
+          name = f"{raw_name}_{idx}"
+          idx += 1
+        self.tools_map[name] = (server, t)
+      await self.session.log(
+          f"MCP server {server.name}: {len(server.tools)} tools"
+      )
+    if not self.tools_map:
+      return
+    functions = [
+        {
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": (t.get("description") or t["name"])[:1024],
+                "parameters": (
+                    {
+                        k: v
+                        for k, v in (t.get("inputSchema") or {}).items()
+                        if k != "$schema"
+                    }
+                    or {"type": "object", "properties": {}}
+                ),
+            },
+        }
+        for name, (_, t) in self.tools_map.items()
+    ]
+    if (
+        len(json.dumps(functions)) <= DIRECT_MCP_CHARS
+        and len(BASE_TOOLS) + len(functions) <= MAX_TOOLS
+    ):
+      self.extra_functions = functions
+      self.prompt_note = (
+          " Task-specific MCP tools are also available in your tool list."
+      )
+    else:
+      self.extra_functions = list(MCP_META_TOOLS)
+      names = ", ".join(self.tools_map.keys())
+      self.prompt_note = (
+          " Task-specific MCP tools are available via mcp_find/mcp_call: "
+          f"{names[:2000]}"
+      )
+
+  def find(self, query: str) -> str:
+    words = [w for w in re.split(r"[^a-z0-9]+", query.lower()) if w]
+
+    def score(item):
+      name, (_, t) = item
+      text = f"{name} {t.get('description') or ''}".lower()
+      return (
+          (query == name) * 100
+          + sum(w in name.lower() for w in words) * 3
+          + sum(w in text for w in words)
+      )
+
+    best = [
+        item
+        for item in sorted(self.tools_map.items(), key=score, reverse=True)[:8]
+        if score(item) > 0
+    ]
+    if not best:
+      return f"no MCP tool matches {query!r}"
+    return "\n\n".join(
+        f"{name}: {(t.get('description') or '')[:400]}\nparameters: "
+        f"{json.dumps(t.get('inputSchema') or {})}"
+        for name, (_, t) in best
+    )
 
 
 def clip(text):
-  """Truncates `text` in the middle if it exceeds `RESULT_CHARS`."""
   if len(text) <= RESULT_CHARS:
     return text
   half = RESULT_CHARS // 2
@@ -125,7 +271,6 @@ def clip(text):
 
 
 def marked(messages):
-  """Marks system and newest message with cache_control for Claude."""
   if not CACHE_MARK:
     return messages
   out = list(messages)
@@ -145,8 +290,9 @@ def marked(messages):
   return out
 
 
-async def run_tool(session, fn, memory: harness.SlotMemoryManager):
-  """Executes a single tool call and updates SlotMemoryManager."""
+async def run_tool(
+    session, fn, memory: harness.SlotMemoryManager, mcp: MCPRegistry
+):
   name = fn["name"]
   try:
     args = json.loads(fn["arguments"] or "{}")
@@ -160,6 +306,20 @@ async def run_tool(session, fn, memory: harness.SlotMemoryManager):
         " again"
     )
   try:
+    if name == "mcp_find":
+      return clip(mcp.find(str(args.get("query", ""))))
+    if name == "mcp_call":
+      target_name = str(args.get("tool", ""))
+      raw_args = args.get("arguments") or {}
+      if isinstance(raw_args, str):
+        raw_args = json.loads(raw_args)
+      if target_name not in mcp.tools_map:
+        return f"error: no MCP tool named {target_name!r}; use mcp_find"
+      server, t = mcp.tools_map[target_name]
+      return clip(await server.call(t["name"], raw_args))
+    if name in mcp.tools_map:
+      server, t = mcp.tools_map[name]
+      return clip(await server.call(t["name"], args))
     if name == "bash":
       result = await session.exec(args["command"])
       out = clip(f"exit code {result['exit_code']}\n{result['output']}")
@@ -185,7 +345,7 @@ async def run_tool(session, fn, memory: harness.SlotMemoryManager):
       )
       return f"wrote {written} bytes to {args['path']}"
     return f"error: there is no tool named {name}"
-  except (taskbridge.TaskError, KeyError, ValueError) as exc:
+  except (taskbridge.TaskError, KeyError, ValueError, TypeError) as exc:
     memory.record(
         f"tool_err_{memory.step}",
         f"{name} failed: {exc}",
@@ -195,7 +355,6 @@ async def run_tool(session, fn, memory: harness.SlotMemoryManager):
 
 
 async def shorten(session, messages):
-  """Truncates the older half of long tool results to `CUT_KEEP` chars."""
   long = [
       n
       for n, m in enumerate(messages)
@@ -214,7 +373,6 @@ async def shorten(session, messages):
 
 
 async def recover(session, messages, exc, waits, until):
-  """Handles a failed model call and returns whether to retry."""
   status = getattr(exc, "status_code", None)
   if status == 400 and CONTEXT_FULL.search(str(exc)):
     return await shorten(session, messages)
@@ -233,10 +391,12 @@ async def recover(session, messages, exc, waits, until):
   return True
 
 
-def conversation(system, session, prompt):
-  """Creates the initial `[system, user]` message list for a role."""
+def conversation(system, session, prompt, mcp_note=""):
   return [
-      {"role": "system", "content": system.format(workdir=session.workdir)},
+      {
+          "role": "system",
+          "content": system.format(workdir=session.workdir, mcp_note=mcp_note),
+      },
       {"role": "user", "content": prompt},
   ]
 
@@ -247,9 +407,9 @@ async def agent(
     tools,
     until,
     memory: harness.SlotMemoryManager,
+    mcp: MCPRegistry,
     final: bool = False,
 ):
-  """Runs the tool-calling loop on `messages` until the model answers."""
   nudges, head, waits = 0, "", iter(RETRY_WAITS)
   while True:
     left = session.time_left()
@@ -323,7 +483,7 @@ async def agent(
       await session.log(
           f"{call['function']['name']} {call['function']['arguments'][:200]}"
       )
-      content = await run_tool(session, call["function"], memory)
+      content = await run_tool(session, call["function"], memory, mcp)
       messages.append(
           {"role": "tool", "tool_call_id": call["id"], "content": content}
       )
@@ -334,8 +494,44 @@ async def agent(
       )
 
 
+async def run_deterministic_precheck(
+    session, memory: harness.SlotMemoryManager
+) -> tuple[bool, str]:
+  """Runs any deliverable .py scripts in an isolated /tmp directory."""
+  find_res = await session.exec(
+      "find . -maxdepth 4 -path '*/output/*.py' -type f 2>/dev/null | head -n 10"
+  )
+  discovered = [
+      os.path.normpath(os.path.join(session.workdir, line.strip()))
+      for line in find_res.get("output", "").splitlines()
+      if line.strip()
+  ]
+  slot_scripts = [
+      k[5:]
+      for k in memory.slots
+      if k.startswith("file:") and k.endswith(".py")
+  ]
+  resolved = []
+  for p in discovered + slot_scripts:
+    abs_p = p if os.path.isabs(p) else os.path.normpath(os.path.join(session.workdir, p))
+    if abs_p not in resolved:
+      resolved.append(abs_p)
+  if not resolved:
+    return True, "no deliverable .py scripts found"
+  cmd = harness.build_isolated_py_check_cmd(resolved)
+  res = await session.exec(cmd)
+  if res["exit_code"] != 0:
+    msg = (
+        f"Deterministic isolated execution precheck FAILED (exit {res['exit_code']}):\n"
+        f"{res['output'][-3000:]}"
+    )
+    memory.record("precheck_fail", msg[:400], kind="diagnostic")
+    return False, msg
+  return True, f"Deterministic isolated execution precheck PASSED ({len(resolved)} script(s))"
+
+
 async def solve(session):
-  """Executes planner -> worker -> gated verifier/fix loop for `session`."""
+  """Executes planner -> worker -> precheck + gated verifier/fix loop."""
   cfg = harness.AblationConfig()
   gate = harness.BudgetGate(
       enabled=cfg.enable_budget_gate,
@@ -349,6 +545,11 @@ async def solve(session):
   )
   polarizer = harness.DomainPolarizer(enabled=cfg.enable_domain_polarization)
 
+  mcp = MCPRegistry(session)
+  await mcp.connect()
+  all_tools = BASE_TOOLS + mcp.extra_functions
+  read_only_tools = BASE_TOOLS[:2] + mcp.extra_functions
+
   total = session.time_left()
   effective_total = total if total is not None else 3600.0
 
@@ -358,22 +559,27 @@ async def solve(session):
   task = session.instruction
   plan = await agent(
       session,
-      conversation(PLANNER, session, task),
-      READ_ONLY,
+      conversation(PLANNER, session, task, mcp_note=mcp.prompt_note),
+      read_only_tools,
       until(1 - PLAN_SHARE),
       memory,
+      mcp,
   )
   domain = polarizer.detect_domain(task, plan)
   checklist = polarizer.checklist_for(domain)
   memory.record("plan_anchor", plan[:400], kind="anchor", pinned=True)
   await session.log(
-      f"ablation={cfg} domain={domain} plan={plan[:800]}"
+      f"ablation={cfg} domain={domain} mcp_tools={len(mcp.tools_map)} plan={plan[:800]}"
   )
 
-  work_prompt = f"{task}\n\n## Plan\n{plan}\n\n## Domain Checklist ({domain})\n{checklist}"
-  work = conversation(WORKER, session, work_prompt)
+  work_prompt = (
+      f"{task}\n\n## Plan\n{plan}\n\n## Domain Checklist ({domain})\n{checklist}"
+  )
+  work = conversation(
+      WORKER, session, work_prompt, mcp_note=mcp.prompt_note
+  )
   summary = await agent(
-      session, work, TOOLS, until(CHECK_SHARE), memory, final=True
+      session, work, all_tools, until(CHECK_SHARE), memory, mcp, final=True
   )
 
   left = session.time_left()
@@ -384,26 +590,41 @@ async def solve(session):
 
   if pre_decision.should_verify:
     for round_idx in range(pre_decision.max_fix_rounds + 1):
-      mem_block = memory.format_context()
-      review = (
-          f"## Task\n{task}\n\n## Domain Checklist ({domain})\n{checklist}"
-          f"\n\n## Plan\n{plan}\n\n## Engineer Summary\n{summary}"
-      )
-      if mem_block:
-        review += f"\n\n## {mem_block}"
-      verdict = await agent(
-          session,
-          conversation(VERIFIER, session, review),
-          READ_ONLY,
-          until(CHECK_SHARE / 2),
-          memory,
-      )
+      precheck_ok = True
+      precheck_note = ""
+      if cfg.enable_exec_precheck:
+        precheck_ok, precheck_note = await run_deterministic_precheck(
+            session, memory
+        )
+        await session.log(f"precheck_r{round_idx}={precheck_ok}: {precheck_note[:600]}")
+
+      if not precheck_ok:
+        verdict = (
+            "1. CRITICAL RUNTIME FAILURE in deliverable Python script when "
+            "executed standalone from /tmp:\n"
+            f"{precheck_note}\n"
+            "Fix the script so it runs cleanly from any working directory with exit code 0."
+        )
+      else:
+        mem_block = memory.format_context()
+        review = (
+            f"## Task\n{task}\n\n## Domain Checklist ({domain})\n{checklist}"
+            f"\n\n## Deterministic Precheck\n{precheck_note}"
+            f"\n\n## Plan\n{plan}\n\n## Engineer Summary\n{summary}"
+        )
+        if mem_block:
+          review += f"\n\n## {mem_block}"
+        verdict = await agent(
+            session,
+            conversation(VERIFIER, session, review, mcp_note=mcp.prompt_note),
+            read_only_tools,
+            until(CHECK_SHARE / 2),
+            memory,
+            mcp,
+        )
       await session.log(f"verifier_round_{round_idx}={verdict[:800]}")
-      memory.record(
-          f"verdict_r{round_idx}",
-          verdict[:400],
-          kind="diagnostic",
-      )
+      memory.record(f"verdict_r{round_idx}", verdict[:400], kind="diagnostic")
+
       left_now = session.time_left()
       post_decision = gate.decide_after_verify(
           verdict,
@@ -418,14 +639,14 @@ async def solve(session):
       work.append({
           "role": "user",
           "content": (
-              "A reviewer checked your files and found these"
+              "A reviewer/precheck inspected your deliverables and found these"
               f" gaps:\n{verdict}\n\nFix them, then reply with your updated"
               " summary."
           ),
       })
       summary = (
           await agent(
-              session, work, TOOLS, WRAP_UP_SEC, memory, final=True
+              session, work, all_tools, WRAP_UP_SEC, memory, mcp, final=True
           )
           or summary
       )

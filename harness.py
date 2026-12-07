@@ -41,6 +41,9 @@ class AblationConfig:
   enable_domain_polarization: bool = field(
       default_factory=lambda: _env_flag("PLE_ENABLE_DOMAIN_POLARIZATION", True)
   )
+  enable_exec_precheck: bool = field(
+      default_factory=lambda: _env_flag("PLE_ENABLE_EXEC_PRECHECK", True)
+  )
   max_memory_slots: int = field(
       default_factory=lambda: int(os.environ.get("PLE_MAX_MEMORY_SLOTS", "12"))
   )
@@ -376,3 +379,17 @@ class DomainPolarizer:
     if not self.enabled:
       return self._CHECKLISTS["general"]
     return self._CHECKLISTS.get(domain, self._CHECKLISTS["general"])
+
+
+def build_isolated_py_check_cmd(script_paths: Iterable[str]) -> str:
+  """Builds a bash command to run .py deliverables in an isolated /tmp dir."""
+  quoted = " ".join(f'"{p}"' for p in script_paths)
+  return (
+      "TMPD=$(mktemp -d /tmp/ple_precheck_XXXXXX) && trap 'rm -rf \"$TMPD\"' EXIT; "
+      f"for f in {quoted}; do "
+      "if [ -f \"$f\" ]; then "
+      "echo \"=== PRECHECK $f ===\"; "
+      "(cd \"$TMPD\" && timeout 45 python3 \"$f\") || exit 1; "
+      "fi; done"
+  )
+
