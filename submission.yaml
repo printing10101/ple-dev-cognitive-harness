@@ -6,8 +6,8 @@ install: >-
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
-  MAX_OUTPUT_TOKENS: "12000"
-  COMPACT_AT_TOKENS: "24000"
+  MAX_OUTPUT_TOKENS: "8192"
+  COMPACT_AT_TOKENS: "20000"
   PLE_ENABLE_BUDGET_GATE: "1"
   PLE_ENABLE_SLOT_MEMORY: "1"
   PLE_ENABLE_DOMAIN_POLARIZATION: "1"

@@ -43,6 +43,7 @@ CONTEXT_FULL = re.compile(
 CUT_KEEP = 1000
 MAX_NUDGES = 3
 MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "16000"))
+COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "22000"))
 CACHE_MARK = "claude" in MODEL.lower()
 PLAN_SHARE = 0.1
 CHECK_SHARE = 0.25
@@ -372,10 +373,39 @@ async def shorten(session, messages):
   return True
 
 
-async def recover(session, messages, exc, waits, until):
+async def compact_history(
+    session, messages: list[dict[str, Any]], memory: harness.SlotMemoryManager
+) -> bool:
+  """Compacts older middle turns into SlotMemoryManager summary (P06 apoptosis)."""
+  if len(messages) <= 8:
+    return False
+  # Find a safe cut boundary near the last 6 messages that does not orphan tool replies.
+  keep_start = max(2, len(messages) - 6)
+  while keep_start > 2 and messages[keep_start].get("role") == "tool":
+    keep_start -= 1
+  if keep_start <= 2:
+    return False
+  removed = keep_start - 2
+  mem_text = memory.format_context()
+  bridge = (
+      f"[Context compacted: {removed} earlier turns evicted to stay within "
+      "token budget.]"
+  )
+  if mem_text:
+    bridge += f"\n{mem_text}"
+  messages[2:keep_start] = [{"role": "user", "content": bridge}]
+  await session.log(f"compacted {removed} older turns into slot memory summary")
+  return True
+
+
+async def recover(
+    session, messages, exc, waits, until, memory: harness.SlotMemoryManager
+):
   status = getattr(exc, "status_code", None)
   if status == 400 and CONTEXT_FULL.search(str(exc)):
-    return await shorten(session, messages)
+    if await shorten(session, messages):
+      return True
+    return await compact_history(session, messages, memory)
   wait = next(waits, None)
   if wait is None or not (
       status is None or status in (408, 409, 429) or status >= 500
@@ -441,7 +471,7 @@ async def agent(
         return head
       continue
     except openai.APIError as exc:
-      if await recover(session, messages, exc, waits, until):
+      if await recover(session, messages, exc, waits, until, memory):
         continue
       raise
     waits = iter(RETRY_WAITS)
@@ -453,6 +483,8 @@ async def agent(
           reply.usage.completion_tokens,
           getattr(details, "cached_tokens", 0) or 0,
       )
+      if reply.usage.prompt_tokens >= COMPACT_AT_TOKENS:
+        await compact_history(session, messages, memory)
     message, cut = (
         reply.choices[0].message,
         reply.choices[0].finish_reason == "length",
