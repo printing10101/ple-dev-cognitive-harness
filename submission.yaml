@@ -1,5 +1,5 @@
 name: dev-cognitive-harness
-model_api: openai-compatible/Qwen3-14B-Q4_K_M
+model_api: openai-compatible/Inkling-2-Mini-UD-Q3_K_XL
 model_base_url: https://llm.example.org/v1
 install: >-
   uv venv --python 3.12 /opt/harness/venv
