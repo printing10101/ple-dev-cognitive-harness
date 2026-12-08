@@ -1,5 +1,5 @@
 name: dev-cognitive-harness
-model_api: openai-compatible/qwen4-35b-a3b-compact
+model_api: openai-compatible/Qwen3-14B-Q4_K_M
 model_base_url: https://llm.example.org/v1
 install: >-
   uv venv --python 3.12 /opt/harness/venv
@@ -7,7 +7,7 @@ install: >-
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
   MAX_OUTPUT_TOKENS: "8192"
-  COMPACT_AT_TOKENS: "20000"
+  COMPACT_AT_TOKENS: "18000"
   PLE_ENABLE_BUDGET_GATE: "1"
   PLE_ENABLE_SLOT_MEMORY: "1"
   PLE_ENABLE_DOMAIN_POLARIZATION: "1"
