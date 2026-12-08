@@ -85,7 +85,9 @@ class BudgetGate:
   def estimate_gap_severity(verifier_reply: str) -> float:
     """Estimates normalized gap severity in [0.0, 1.0] from verifier text."""
     text = (verifier_reply or "").strip()
-    if not text or text.upper() == "PASS":
+    if not text:
+      return 0.5
+    if text.strip("*_. \r\n\t").upper() == "PASS":
       return 0.0
     items = re.findall(r"(?m)^\s*(?:\d+\.|[-*])\s+", text)
     critical = len(
