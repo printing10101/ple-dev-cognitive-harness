@@ -291,6 +291,20 @@ class DomainPolarizer:
           "fire-resistance",
           "tank",
           "clash",
+          "cooling tower",
+          "condenser",
+          "heat rejection",
+          "wet-bulb",
+          "wet bulb",
+          "chiller",
+          "ashrae",
+          "psychrometric",
+          "evaporation",
+          "blowdown",
+          "cycles of concentration",
+          "ct_schedule",
+          "ct_calc",
+          "ct_heat",
       ),
       "electrical": (
           "voltage",
@@ -339,8 +353,9 @@ class DomainPolarizer:
   _CHECKLISTS: dict[str, str] = {
       "mechanical": (
           "Focus checks on: 3D spatial clash clearance (pipes/ducts/beams/"
-          "sprinklers), flow/pressure/thermal balance, SI/IP unit consistency, "
-          "and exact deliverable script/file paths."
+          "sprinklers), thermal/hydraulic/flow/LCC balance, ASHRAE/vendor "
+          "parameter extraction from source docs, DXF layers/entities, Excel "
+          "sheets/formulas, SI/IP unit consistency, and exact deliverable paths."
       ),
       "electrical": (
           "Focus checks on: kVA/kW/ampacity & voltage-drop math, breaker/cable "
