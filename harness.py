@@ -49,12 +49,12 @@ class AblationConfig:
   )
   max_task_input_tokens: int = field(
       default_factory=lambda: int(
-          os.environ.get("PLE_MAX_TASK_INPUT_TOKENS", "15000000")
+          os.environ.get("PLE_MAX_TASK_INPUT_TOKENS", "25000000")
       )
   )
   max_task_output_tokens: int = field(
       default_factory=lambda: int(
-          os.environ.get("PLE_MAX_TASK_OUTPUT_TOKENS", "300000")
+          os.environ.get("PLE_MAX_TASK_OUTPUT_TOKENS", "400000")
       )
   )
 

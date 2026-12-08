@@ -79,19 +79,20 @@ WORKER = (
     " cells/formulas, and DXF layers/entities via Python). If a deliverable is"
     " a Python script (e.g. solution.py), test running it from /tmp (cd /tmp"
     " && python3 <script>) so it exits 0 cleanly. When done, reply without"
-    " calling a tool: a short summary of each deliverable, where it is, and"
-    " the verified key numbers."
+    " check it. When done, reply without calling a tool: a short summary of"
+    " each deliverable, where it is, and the verified key numbers."
 )
 
 VERIFIER = (
     "You check an engineer's work on a task in a Linux container. You get the"
     " task, the plan, and the engineer's summary of what was delivered. Use"
     " bash/python (and view_image for drawings/renders) to actually inspect"
-    " every deliverable (extract/list .zip contents, read .xlsx cells/values,"
-    " check .dxf layers/entities, and run any .py scripts from /tmp) and"
-    " recompute key numbers directly against the input files. Reject any"
-    " placeholder or unverified values. Do not create or change any file. If"
-    " everything holds, reply with the single word PASS and nothing else."
+    " every deliverable (extract/list .zip contents, verify .xlsx cells have"
+    " computed numeric values with no #REF!/#NAME?/None errors, check .dxf"
+    " layers/entities, cross-check that key numbers match across all files"
+    " and input docs, and run any .py scripts from /tmp). Reject any"
+    " placeholder or inconsistent values. Do not create or change any file."
+    " If everything holds, reply with the single word PASS and nothing else."
     " Otherwise reply with a numbered list of specific gaps."
 )
 
@@ -756,7 +757,7 @@ async def solve(session):
       mcp,
       gate=gate,
       final=True,
-      max_turns=45,
+      max_turns=90,
   )
 
   left = session.time_left()
@@ -833,7 +834,7 @@ async def solve(session):
               mcp,
               gate=gate,
               final=True,
-              max_turns=20,
+              max_turns=35,
           )
           or summary
       )
