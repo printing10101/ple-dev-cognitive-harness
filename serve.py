@@ -591,15 +591,23 @@ async def solve(session):
     return 0 if total is None else total * share
 
   task = session.instruction
+  tree_res = await session.exec(
+      "find . -maxdepth 5 -type f 2>/dev/null | sort | head -n 120"
+  )
+  file_tree = tree_res.get("output", "").strip()
+  plan_input = task
+  if file_tree:
+    plan_input = f"{task}\n\n## Workspace Files (auto-discovered)\n{file_tree}"
+
   plan = await agent(
       session,
-      conversation(PLANNER, session, task, mcp_note=mcp.prompt_note),
+      conversation(PLANNER, session, plan_input, mcp_note=mcp.prompt_note),
       read_only_tools,
       until(1 - PLAN_SHARE),
       memory,
       mcp,
   )
-  domain = polarizer.detect_domain(task, plan)
+  domain = polarizer.detect_domain(task, file_tree, plan)
   checklist = polarizer.checklist_for(domain)
   memory.record("plan_anchor", plan[:400], kind="anchor", pinned=True)
   await session.log(
@@ -607,7 +615,8 @@ async def solve(session):
   )
 
   work_prompt = (
-      f"{task}\n\n## Plan\n{plan}\n\n## Domain Checklist ({domain})\n{checklist}"
+      f"{task}\n\n## Workspace Files\n{file_tree}\n\n"
+      f"## Plan\n{plan}\n\n## Domain Checklist ({domain})\n{checklist}"
   )
   work = conversation(
       WORKER, session, work_prompt, mcp_note=mcp.prompt_note
