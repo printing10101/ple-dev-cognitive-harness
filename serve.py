@@ -37,7 +37,7 @@ RESULT_CHARS = 20_000
 RETRY_WAITS = (5, 15, 30, 60, 120)
 CONTEXT_FULL = re.compile(
     r"context.?(length|window)|prompt is too long|maximum prompt length"
-    r"|exceed[^.]{0,40}(token|context)",
+    r"|exceed[^.]{0,40}(token|context)|out of memory",
     re.I,
 )
 CUT_KEEP = 1000
@@ -541,7 +541,9 @@ async def run_deterministic_precheck(
   slot_scripts = [
       k[5:]
       for k in memory.slots
-      if k.startswith("file:") and k.endswith(".py")
+      if k.startswith("file:")
+      and k.endswith(".py")
+      and ("/output/" in k or k.endswith("/solution.py"))
   ]
   resolved = []
   for p in discovered + slot_scripts:
