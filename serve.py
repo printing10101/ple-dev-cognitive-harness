@@ -50,7 +50,7 @@ CACHE_MARK = "claude" in MODEL.lower()
 PLAN_SHARE = 0.1
 CHECK_SHARE = 0.25
 MIN_STEP_SEC = 120
-MAX_FIX_ROUNDS = 2
+MAX_FIX_ROUNDS = 3
 DIRECT_MCP_CHARS = 12_000
 MAX_TOOLS = 64
 
@@ -74,7 +74,10 @@ WORKER = (
     " files show it is wrong. Use view_image to read engineering drawings"
     " (.png/.jpg) and visually verify rendered layouts, and use Python to"
     " parse .docx/.pdf/.csv/.xlsx/.ifc inputs—NEVER invent or leave"
-    " placeholder numbers. Write each deliverable exactly where and in the"
+    " placeholder numbers. Build early: write and run a working builder script"
+    " to produce a complete draft deliverable on disk within your first ~25"
+    " tool calls (do NOT spend 50+ turns only reading), then refine all"
+    " engineering numbers. Write each deliverable exactly where and in the"
     " format the task asks (if .zip, verify its exact internal filenames, Excel"
     " cells/formulas, and DXF layers/entities via Python). If a deliverable is"
     " a Python script (e.g. solution.py), test running it from /tmp (cd /tmp"
@@ -507,12 +510,29 @@ async def agent(
 ):
   nudges, head, waits, turn_idx = 0, "", iter(RETRY_WAITS), 0
   warned_budget = False
+  warned_early = False
   while True:
     turn_idx += 1
     left = session.time_left()
     turn_cap_hit = max_turns is not None and turn_idx >= max_turns
     token_cap_hit = gate is not None and gate.token_budget_exhausted(0.95)
     wrap_up = turn_cap_hit or token_cap_hit or (left is not None and left < until)
+    if (
+        not wrap_up
+        and not warned_early
+        and max_turns is not None
+        and max_turns >= 80
+        and turn_idx == 30
+    ):
+      warned_early = True
+      messages.append({
+          "role": "user",
+          "content": (
+              "Pacing check (turn 30): ensure you have written and executed a"
+              " builder script that produces the draft deliverable on disk now,"
+              " then use remaining turns to verify and refine numbers."
+          ),
+      })
     if (
         not wrap_up
         and not warned_budget
@@ -757,7 +777,7 @@ async def solve(session):
       mcp,
       gate=gate,
       final=True,
-      max_turns=90,
+      max_turns=110,
   )
 
   left = session.time_left()
@@ -834,7 +854,7 @@ async def solve(session):
               mcp,
               gate=gate,
               final=True,
-              max_turns=35,
+              max_turns=45,
           )
           or summary
       )
