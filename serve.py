@@ -34,17 +34,18 @@ WRAP_UP = {
     "role": "user",
     "content": "Time is up for this step. Stop and reply with your answer.",
 }
-RESULT_CHARS = 20_000
+RESULT_CHARS = 10_000
 RETRY_WAITS = (5, 15, 30, 60, 120)
 CONTEXT_FULL = re.compile(
     r"context.?(length|window)|prompt is too long|maximum prompt length"
     r"|exceed[^.]{0,40}(token|context)|out of memory",
     re.I,
 )
-CUT_KEEP = 1000
+CUT_KEEP = 800
 MAX_NUDGES = 3
-MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "16000"))
-COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "22000"))
+MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "12000"))
+COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "32000"))
+MAX_ACTIVE_IMAGES = 3
 CACHE_MARK = "claude" in MODEL.lower()
 PLAN_SHARE = 0.1
 CHECK_SHARE = 0.25
@@ -499,15 +500,33 @@ async def agent(
     until,
     memory: harness.SlotMemoryManager,
     mcp: MCPRegistry,
+    gate: harness.BudgetGate | None = None,
     final: bool = False,
     max_turns: int | None = None,
 ):
   nudges, head, waits, turn_idx = 0, "", iter(RETRY_WAITS), 0
+  warned_budget = False
   while True:
     turn_idx += 1
     left = session.time_left()
     turn_cap_hit = max_turns is not None and turn_idx >= max_turns
-    wrap_up = turn_cap_hit or (left is not None and left < until)
+    token_cap_hit = gate is not None and gate.token_budget_exhausted(0.95)
+    wrap_up = turn_cap_hit or token_cap_hit or (left is not None and left < until)
+    if (
+        not wrap_up
+        and not warned_budget
+        and max_turns is not None
+        and max_turns >= 20
+        and turn_idx >= max_turns - 10
+    ):
+      warned_budget = True
+      messages.append({
+          "role": "user",
+          "content": (
+              f"Budget notice: {max_turns - turn_idx} turns left before wrap-up."
+              " Finalize your deliverables and run a quick check now."
+          ),
+      })
     if wrap_up and messages[-1:] != [WRAP_UP]:
       messages.append(dict(WRAP_UP))
     if left is None:
@@ -547,6 +566,10 @@ async def agent(
           reply.usage.completion_tokens,
           getattr(details, "cached_tokens", 0) or 0,
       )
+      if gate is not None:
+        gate.add_usage(
+            reply.usage.prompt_tokens, reply.usage.completion_tokens
+        )
       if reply.usage.prompt_tokens >= COMPACT_AT_TOKENS:
         await compact_history(session, messages, memory)
     message, cut = (
@@ -602,6 +625,27 @@ async def agent(
       for _, url in pending_images:
         blocks.append({"type": "image_url", "image_url": {"url": url}})
       messages.append({"role": "user", "content": blocks})
+      # Image apoptosis: keep at most MAX_ACTIVE_IMAGES image messages in live context.
+      img_msg_indices = [
+          idx
+          for idx, msg in enumerate(messages)
+          if msg.get("role") == "user"
+          and isinstance(msg.get("content"), list)
+          and any(
+              isinstance(b, dict) and b.get("type") == "image_url"
+              for b in msg["content"]
+          )
+      ]
+      for old_idx in img_msg_indices[:-MAX_ACTIVE_IMAGES]:
+        text_parts = [
+            b.get("text", "")
+            for b in messages[old_idx]["content"]
+            if isinstance(b, dict) and b.get("type") == "text"
+        ]
+        messages[old_idx] = {
+            "role": "user",
+            "content": " ".join(text_parts) + " [older image evicted]",
+        }
 
 
 async def run_deterministic_precheck(
@@ -650,6 +694,8 @@ async def solve(session):
       min_verify_sec=MIN_STEP_SEC,
       min_fix_sec=MIN_STEP_SEC + 60,
       base_max_fix_rounds=MAX_FIX_ROUNDS,
+      max_input_tokens=cfg.max_task_input_tokens,
+      max_output_tokens=cfg.max_task_output_tokens,
   )
   memory = harness.SlotMemoryManager(
       enabled=cfg.enable_slot_memory,
@@ -684,7 +730,8 @@ async def solve(session):
       until(1 - PLAN_SHARE),
       memory,
       mcp,
-      max_turns=10,
+      gate=gate,
+      max_turns=8,
   )
   domain = polarizer.detect_domain(task, file_tree, plan)
   checklist = polarizer.checklist_for(domain)
@@ -701,7 +748,15 @@ async def solve(session):
       WORKER, session, work_prompt, mcp_note=mcp.prompt_note
   )
   summary = await agent(
-      session, work, all_tools, until(CHECK_SHARE), memory, mcp, final=True
+      session,
+      work,
+      all_tools,
+      until(CHECK_SHARE),
+      memory,
+      mcp,
+      gate=gate,
+      final=True,
+      max_turns=45,
   )
 
   left = session.time_left()
@@ -743,6 +798,8 @@ async def solve(session):
             until(CHECK_SHARE / 2),
             memory,
             mcp,
+            gate=gate,
+            max_turns=12,
         )
       await session.log(f"verifier_round_{round_idx}={verdict[:800]}")
       memory.record(f"verdict_r{round_idx}", verdict[:400], kind="diagnostic")
@@ -768,13 +825,22 @@ async def solve(session):
       })
       summary = (
           await agent(
-              session, work, all_tools, WRAP_UP_SEC, memory, mcp, final=True
+              session,
+              work,
+              all_tools,
+              WRAP_UP_SEC,
+              memory,
+              mcp,
+              gate=gate,
+              final=True,
+              max_turns=20,
           )
           or summary
       )
 
   await session.log(
       f"harness_stats verify_calls={gate.verify_calls} fix_rounds={gate.fix_rounds} "
+      f"in_tokens={gate.input_tokens_used} out_tokens={gate.output_tokens_used} "
       f"mem_evicted={memory.evicted_count} mem_resets={memory.reset_count}"
   )
   return summary or session.final_message

@@ -47,6 +47,16 @@ class AblationConfig:
   max_memory_slots: int = field(
       default_factory=lambda: int(os.environ.get("PLE_MAX_MEMORY_SLOTS", "12"))
   )
+  max_task_input_tokens: int = field(
+      default_factory=lambda: int(
+          os.environ.get("PLE_MAX_TASK_INPUT_TOKENS", "15000000")
+      )
+  )
+  max_task_output_tokens: int = field(
+      default_factory=lambda: int(
+          os.environ.get("PLE_MAX_TASK_OUTPUT_TOKENS", "300000")
+      )
+  )
 
 
 @dataclass(frozen=True)
@@ -73,13 +83,33 @@ class BudgetGate:
       min_verify_sec: float = 120.0,
       min_fix_sec: float = 180.0,
       base_max_fix_rounds: int = 2,
+      max_input_tokens: int = 15_000_000,
+      max_output_tokens: int = 300_000,
   ) -> None:
     self.enabled = enabled
     self.min_verify_sec = min_verify_sec
     self.min_fix_sec = min_fix_sec
     self.base_max_fix_rounds = base_max_fix_rounds
+    self.max_input_tokens = max_input_tokens
+    self.max_output_tokens = max_output_tokens
+    self.input_tokens_used = 0
+    self.output_tokens_used = 0
     self.verify_calls = 0
     self.fix_rounds = 0
+
+  def add_usage(self, prompt_tokens: int, completion_tokens: int) -> None:
+    """Accumulates token usage across all roles in a task."""
+    self.input_tokens_used += max(0, prompt_tokens)
+    self.output_tokens_used += max(0, completion_tokens)
+
+  def token_budget_exhausted(self, threshold: float = 1.0) -> bool:
+    """Returns True if input or output token usage exceeds threshold * cap."""
+    if not self.enabled:
+      return False
+    return (
+        self.input_tokens_used >= self.max_input_tokens * threshold
+        or self.output_tokens_used >= self.max_output_tokens * threshold
+    )
 
   @staticmethod
   def estimate_gap_severity(verifier_reply: str) -> float:
@@ -113,6 +143,16 @@ class BudgetGate:
           max_fix_rounds=self.base_max_fix_rounds,
       )
     reserve_ratio = remaining_sec / max(total_sec, 1.0)
+    if self.token_budget_exhausted(0.90):
+      return VerificationDecision(
+          should_verify=False,
+          should_fix=False,
+          reason=(
+              f"token_budget_exhausted(in={self.input_tokens_used},"
+              f"out={self.output_tokens_used})"
+          ),
+          max_fix_rounds=0,
+      )
     if remaining_sec < self.min_verify_sec:
       return VerificationDecision(
           should_verify=False,
@@ -168,6 +208,16 @@ class BudgetGate:
           should_verify=False,
           should_fix=False,
           reason=f"insufficient_fix_reserve({remaining_sec:.0f}s)",
+          max_fix_rounds=max_rounds,
+      )
+    if self.token_budget_exhausted(0.80):
+      return VerificationDecision(
+          should_verify=False,
+          should_fix=False,
+          reason=(
+              f"token_fix_cap(in={self.input_tokens_used},"
+              f"out={self.output_tokens_used})"
+          ),
           max_fix_rounds=max_rounds,
       )
     # Marginal value check: on second+ round, only pay for fix if severity >= 0.4.
