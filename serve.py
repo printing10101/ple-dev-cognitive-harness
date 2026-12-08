@@ -586,6 +586,11 @@ async def agent(
       messages.append(
           {"role": "tool", "tool_call_id": call["id"], "content": content}
       )
+    if left is not None and isinstance(messages[-1].get("content"), str):
+      messages[-1]["content"] += (
+          f"\n[{int((session.time_left() - until) // 60)} minutes left for this"
+          " step]"
+      )
     if pending_images:
       blocks: list[dict[str, Any]] = [
           {
@@ -597,11 +602,6 @@ async def agent(
       for _, url in pending_images:
         blocks.append({"type": "image_url", "image_url": {"url": url}})
       messages.append({"role": "user", "content": blocks})
-    if left is not None:
-      messages[-1]["content"] += (
-          f"\n[{int((session.time_left() - until) // 60)} minutes left for this"
-          " step]"
-      )
 
 
 async def run_deterministic_precheck(
