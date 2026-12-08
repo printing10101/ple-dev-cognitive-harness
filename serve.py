@@ -7,6 +7,7 @@ execution pre-check, and task MCP server integration.
 """
 
 import asyncio
+import base64
 import json
 import os
 import re
@@ -58,35 +59,39 @@ PLANNER = (
     "You plan an engineering task that another engineer will carry out in a"
     " Linux container with no internet access. Inspect only the key task"
     " instructions and input files with your tools (bash starts in {workdir},"
-    " max 10 tool-calling turns), and NEVER create/change files or claim the"
-    " task is complete.{mcp_note} Output a concise plan: (1) exact deliverable"
-    " paths, archive names, sheets/layers, and formats; (2) exact input"
-    " documents to parse; (3) governing engineering formulas and checks."
+    " max 10 tool-calling turns; use view_image to inspect PNG/JPG drawings),"
+    " and NEVER create/change files or claim the task is complete.{mcp_note}"
+    " Output a concise plan: (1) exact deliverable paths, archive names,"
+    " sheets/layers, and formats; (2) exact input documents to parse; (3)"
+    " governing engineering formulas and checks."
 )
 
 WORKER = (
     "You are an expert engineer working on a task in a Linux container with no"
     " internet access. Your tools act inside it, and bash starts in {workdir}."
     "{mcp_note} A plan for the task follows; use it, and correct it where the"
-    " files show it is wrong. Parse all real input documents (.docx/.pdf/.csv/"
-    ".xlsx) with Python—NEVER invent or leave placeholder numbers. Write each"
-    " deliverable exactly where and in the format the task asks (if .zip, verify"
-    " its exact internal filenames, Excel cells/formulas, and DXF layers/entities"
-    " via Python). If a deliverable is a Python script (e.g. solution.py), test"
-    " running it from /tmp (cd /tmp && python3 <script>) so it exits 0 cleanly."
-    " When done, reply without calling a tool: a short summary of each"
-    " deliverable, where it is, and the verified key numbers."
+    " files show it is wrong. Use view_image to read engineering drawings"
+    " (.png/.jpg) and visually verify rendered layouts, and use Python to"
+    " parse .docx/.pdf/.csv/.xlsx/.ifc inputs—NEVER invent or leave"
+    " placeholder numbers. Write each deliverable exactly where and in the"
+    " format the task asks (if .zip, verify its exact internal filenames, Excel"
+    " cells/formulas, and DXF layers/entities via Python). If a deliverable is"
+    " a Python script (e.g. solution.py), test running it from /tmp (cd /tmp"
+    " && python3 <script>) so it exits 0 cleanly. When done, reply without"
+    " calling a tool: a short summary of each deliverable, where it is, and"
+    " the verified key numbers."
 )
 
 VERIFIER = (
     "You check an engineer's work on a task in a Linux container. You get the"
     " task, the plan, and the engineer's summary of what was delivered. Use"
-    " bash/python to actually inspect every deliverable (extract/list .zip"
-    " contents, read .xlsx cells/values, check .dxf layers/entities, and run"
-    " any .py scripts from /tmp) and recompute key numbers directly against the"
-    " input files. Reject any placeholder or unverified values. Do not create or"
-    " change any file. If everything holds, reply with the single word PASS and"
-    " nothing else. Otherwise reply with a numbered list of specific gaps."
+    " bash/python (and view_image for drawings/renders) to actually inspect"
+    " every deliverable (extract/list .zip contents, read .xlsx cells/values,"
+    " check .dxf layers/entities, and run any .py scripts from /tmp) and"
+    " recompute key numbers directly against the input files. Reject any"
+    " placeholder or unverified values. Do not create or change any file. If"
+    " everything holds, reply with the single word PASS and nothing else."
+    " Otherwise reply with a numbered list of specific gaps."
 )
 
 
@@ -117,6 +122,11 @@ BASE_TOOLS = [
         command="string",
     ),
     tool("read_file", "Read a text file.", path="string"),
+    tool(
+        "view_image",
+        "Inspect a PNG/JPG/WEBP image file (e.g. engineering drawing or rendered plot).",
+        path="string",
+    ),
     tool(
         "write_file",
         "Create or overwrite a file; parent folders are created.",
@@ -293,8 +303,22 @@ def marked(messages):
   return out
 
 
+_IMAGE_MIMES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+MAX_IMAGE_BYTES = 8 * 1024 * 1024
+
+
 async def run_tool(
-    session, fn, memory: harness.SlotMemoryManager, mcp: MCPRegistry
+    session,
+    fn,
+    memory: harness.SlotMemoryManager,
+    mcp: MCPRegistry,
+    pending_images: list[tuple[str, str]] | None = None,
 ):
   name = fn["name"]
   try:
@@ -337,6 +361,27 @@ async def run_tool(
       return clip(
           (await session.read_file(args["path"])).decode("utf-8", "replace")
       )
+    if name == "view_image":
+      img_path = args["path"]
+      ext = os.path.splitext(img_path)[1].lower()
+      mime = _IMAGE_MIMES.get(ext)
+      if not mime:
+        return f"error: unsupported image extension {ext!r}; use .png/.jpg/.webp"
+      raw = await session.read_file(img_path)
+      if len(raw) > MAX_IMAGE_BYTES:
+        return (
+            f"error: image {img_path} is {len(raw)} bytes (> {MAX_IMAGE_BYTES});"
+            " crop or downscale it first with Python/PIL"
+        )
+      b64 = base64.b64encode(raw).decode("ascii")
+      if pending_images is not None:
+        pending_images.append((img_path, f"data:{mime};base64,{b64}"))
+      memory.record(
+          f"img:{img_path}",
+          f"Inspected image {img_path} ({len(raw) // 1024} KB)",
+          kind="anchor",
+      )
+      return f"Loaded image {img_path} ({len(raw) // 1024} KB); attached below."
     if name == "write_file":
       written = await session.write_file(args["path"], args["content"])
       memory.on_changepoint(reason=f"rewrote {args['path']}")
@@ -358,13 +403,27 @@ async def run_tool(
 
 
 async def shorten(session, messages):
+  changed = False
+  for n, m in enumerate(messages[:-4]):
+    if m.get("role") == "user" and isinstance(m.get("content"), list):
+      if any(b.get("type") == "image_url" for b in m["content"] if isinstance(b, dict)):
+        text_parts = [
+            b.get("text", "")
+            for b in m["content"]
+            if isinstance(b, dict) and b.get("type") == "text"
+        ]
+        messages[n] = {
+            "role": "user",
+            "content": " ".join(text_parts) + " [earlier image evicted]",
+        }
+        changed = True
   long = [
       n
       for n, m in enumerate(messages)
       if m["role"] == "tool" and len(m["content"]) > 2 * CUT_KEEP
   ]
   if not long:
-    return False
+    return changed
   cut = long[: max(1, len(long) // 2)]
   for n in cut:
     messages[n]["content"] = (
@@ -516,14 +575,28 @@ async def agent(
       continue
     nudges, head = 0, ""
     messages.append(turn)
+    pending_images: list[tuple[str, str]] = []
     for call in turn["tool_calls"]:
       await session.log(
           f"{call['function']['name']} {call['function']['arguments'][:200]}"
       )
-      content = await run_tool(session, call["function"], memory, mcp)
+      content = await run_tool(
+          session, call["function"], memory, mcp, pending_images
+      )
       messages.append(
           {"role": "tool", "tool_call_id": call["id"], "content": content}
       )
+    if pending_images:
+      blocks: list[dict[str, Any]] = [
+          {
+              "type": "text",
+              "text": "Attached image(s) from view_image: "
+              + ", ".join(p for p, _ in pending_images),
+          }
+      ]
+      for _, url in pending_images:
+        blocks.append({"type": "image_url", "image_url": {"url": url}})
+      messages.append({"role": "user", "content": blocks})
     if left is not None:
       messages[-1]["content"] += (
           f"\n[{int((session.time_left() - until) // 60)} minutes left for this"
@@ -587,7 +660,7 @@ async def solve(session):
   mcp = MCPRegistry(session)
   await mcp.connect()
   all_tools = BASE_TOOLS + mcp.extra_functions
-  read_only_tools = BASE_TOOLS[:2] + mcp.extra_functions
+  read_only_tools = BASE_TOOLS[:3] + mcp.extra_functions
 
   total = session.time_left()
   effective_total = total if total is not None else 3600.0
