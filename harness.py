@@ -45,7 +45,7 @@ class AblationConfig:
       default_factory=lambda: _env_flag("PLE_ENABLE_EXEC_PRECHECK", True)
   )
   max_memory_slots: int = field(
-      default_factory=lambda: int(os.environ.get("PLE_MAX_MEMORY_SLOTS", "12"))
+      default_factory=lambda: int(os.environ.get("PLE_MAX_MEMORY_SLOTS", "24"))
   )
   max_task_input_tokens: int = field(
       default_factory=lambda: int(
@@ -281,6 +281,14 @@ class SlotMemoryManager:
     )
     if self.enabled:
       self._enforce_apoptosis()
+
+  def pin_fact(self, key: str, value: str) -> str:
+    """Pins a verified engineering fact so it survives history compaction."""
+    clean_key = re.sub(r"[^A-Za-z0-9_.:-]", "_", (key or "").strip())[:64]
+    if not clean_key:
+      return "error: key must be non-empty"
+    self.record(clean_key, value, kind="anchor", pinned=True)
+    return f"pinned fact `{clean_key}` ({len(self.slots)}/{self.max_slots} active slots)"
 
   def _enforce_apoptosis(self) -> None:
     """Evicts oldest non-pinned slots when active count exceeds max_slots."""

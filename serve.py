@@ -60,11 +60,13 @@ PLANNER = (
     "You plan an engineering task that another engineer will carry out in a"
     " Linux container with no internet access. Inspect only the key task"
     " instructions and input files with your tools (bash starts in {workdir},"
-    " max 10 tool-calling turns; use view_image to inspect PNG/JPG drawings),"
+    " max 8 tool-calling turns; use view_image to inspect PNG/JPG drawings),"
     " and NEVER create/change files or claim the task is complete.{mcp_note}"
+    " Use pin_fact(key, value) to save verified governing document clauses,"
+    " deliverable paths, and key numeric limits so they survive compaction."
     " Output a concise plan: (1) exact deliverable paths, archive names,"
     " sheets/layers, and formats; (2) exact input documents to parse; (3)"
-    " governing engineering formulas and checks."
+    " governing engineering formulas and hard constraints."
 )
 
 WORKER = (
@@ -74,29 +76,35 @@ WORKER = (
     " files show it is wrong. Use view_image to read engineering drawings"
     " (.png/.jpg) and visually verify rendered layouts, and use Python to"
     " parse .docx/.pdf/.csv/.xlsx/.ifc inputs—NEVER invent or leave"
-    " placeholder numbers. Build early: write and run a working builder script"
-    " to produce a complete draft deliverable on disk within your first ~25"
-    " tool calls (do NOT spend 50+ turns only reading), then refine all"
-    " engineering numbers. Write each deliverable exactly where and in the"
-    " format the task asks (if .zip, verify its exact internal filenames, Excel"
-    " cells/formulas, and DXF layers/entities via Python). If a deliverable is"
-    " a Python script (e.g. solution.py), test running it from /tmp (cd /tmp"
-    " && python3 <script>) so it exits 0 cleanly. When done, reply without"
-    " check it. When done, reply without calling a tool: a short summary of"
-    " each deliverable, where it is, and the verified key numbers."
+    " placeholder numbers. IMPORTANT: Whenever you extract verified numeric"
+    " parameters, governing clauses, weather percentiles, or plant/equipment"
+    " limits, immediately call pin_fact(key, value) so they survive context"
+    " compaction. Build early: write and run a working builder script to"
+    " produce a complete draft deliverable on disk within your first ~25 tool"
+    " calls (do NOT spend 50+ turns only reading), then verify every hard"
+    " constraint margin is >= 0 (zero negative electrical/water/structural/"
+    " clearance margins) and all numbers match across files. Write each"
+    " deliverable exactly where and in the format the task asks (if .zip,"
+    " verify its exact internal filenames, Excel cells/formulas, and DXF"
+    " layers/entities via Python). If a deliverable is a Python script (e.g."
+    " solution.py), test running it from /tmp (cd /tmp && python3 <script>)"
+    " so it exits 0 cleanly. When done, reply without calling a tool: a short"
+    " summary of each deliverable, where it is, and the verified key numbers."
 )
 
 VERIFIER = (
     "You check an engineer's work on a task in a Linux container. You get the"
-    " task, the plan, and the engineer's summary of what was delivered. Use"
-    " bash/python (and view_image for drawings/renders) to actually inspect"
-    " every deliverable (extract/list .zip contents, verify .xlsx cells have"
-    " computed numeric values with no #REF!/#NAME?/None errors, check .dxf"
-    " layers/entities, cross-check that key numbers match across all files"
-    " and input docs, and run any .py scripts from /tmp). Reject any"
-    " placeholder or inconsistent values. Do not create or change any file."
-    " If everything holds, reply with the single word PASS and nothing else."
-    " Otherwise reply with a numbered list of specific gaps."
+    " task, the plan, pinned engineering facts, and the engineer's summary."
+    " Use bash/python (and view_image for drawings/renders) to actually"
+    " inspect every deliverable (extract/list .zip contents, verify .xlsx"
+    " cells have computed numeric values with no #REF!/#NAME?/None errors,"
+    " check .dxf layers/entities, verify EVERY hard constraint margin is >= 0"
+    " with no negative margins or flipped percentiles, cross-check numbers"
+    " across all files and source docs, and run any .py scripts from /tmp)."
+    " Reject any placeholder, negative-margin, or inconsistent values. Do not"
+    " create or change any file. If everything holds, reply with the single"
+    " word PASS and nothing else. Otherwise reply with a numbered list of"
+    " specific gaps."
 )
 
 
@@ -131,6 +139,12 @@ BASE_TOOLS = [
         "view_image",
         "Inspect a PNG/JPG/WEBP image file (e.g. engineering drawing or rendered plot).",
         path="string",
+    ),
+    tool(
+        "pin_fact",
+        "Pin a verified engineering parameter, clause, or numeric constraint into persistent slot memory so it survives context compaction.",
+        key="string",
+        value="string",
     ),
     tool(
         "write_file",
@@ -387,6 +401,8 @@ async def run_tool(
           kind="anchor",
       )
       return f"Loaded image {img_path} ({len(raw) // 1024} KB); attached below."
+    if name == "pin_fact":
+      return memory.pin_fact(str(args["key"]), str(args["value"]))
     if name == "write_file":
       written = await session.write_file(args["path"], args["content"])
       memory.on_changepoint(reason=f"rewrote {args['path']}")
@@ -443,10 +459,10 @@ async def compact_history(
     session, messages: list[dict[str, Any]], memory: harness.SlotMemoryManager
 ) -> bool:
   """Compacts older middle turns into SlotMemoryManager summary (P06 apoptosis)."""
-  if len(messages) <= 8:
+  if len(messages) <= 12:
     return False
-  # Find a safe cut boundary near the last 6 messages that does not orphan tool replies.
-  keep_start = max(2, len(messages) - 6)
+  # Find a safe cut boundary near the last 10 messages that does not orphan tool replies.
+  keep_start = max(2, len(messages) - 10)
   while keep_start > 2 and messages[keep_start].get("role") == "tool":
     keep_start -= 1
   if keep_start <= 2:
@@ -727,7 +743,7 @@ async def solve(session):
   mcp = MCPRegistry(session)
   await mcp.connect()
   all_tools = BASE_TOOLS + mcp.extra_functions
-  read_only_tools = BASE_TOOLS[:3] + mcp.extra_functions
+  read_only_tools = BASE_TOOLS[:4] + mcp.extra_functions
 
   total = session.time_left()
   effective_total = total if total is not None else 3600.0
@@ -761,10 +777,13 @@ async def solve(session):
       f"ablation={cfg} domain={domain} mcp_tools={len(mcp.tools_map)} plan={plan[:800]}"
   )
 
+  pinned_block = memory.format_context()
   work_prompt = (
       f"{task}\n\n## Workspace Files\n{file_tree}\n\n"
       f"## Plan\n{plan}\n\n## Domain Checklist ({domain})\n{checklist}"
   )
+  if pinned_block:
+    work_prompt += f"\n\n## {pinned_block}"
   work = conversation(
       WORKER, session, work_prompt, mcp_note=mcp.prompt_note
   )
