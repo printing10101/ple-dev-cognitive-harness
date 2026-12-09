@@ -85,7 +85,7 @@ WORKER = (
     " by guesswork—encode all governing physics/code requirements into a Python"
     " solver (scipy/LP/constrained search, or 3D AABB/grid routing for spatial"
     " tasks) so the output is constructed directly inside the feasible domain."
-    " Call assert_constraint(name, value, limit, op, unit, source) for every"
+    " Call assert_constraint(constraint, value, limit, op, unit, source) for every"
     " governing hard constraint after computing your solution (any negative"
     " margin will block submission until resolved). Build early: write and run"
     " a working builder script to produce a complete draft deliverable on disk"
@@ -158,8 +158,8 @@ BASE_TOOLS = [
     tool(
         "assert_constraint",
         "Deterministically evaluate and record a hard engineering constraint (e.g. capacity >= demand, DCR <= 1.0, clearance >= min). Returns exact signed margin and PASS/VIOLATION; any active VIOLATION blocks finalization.",
-        ["name", "value", "limit", "op"],
-        name="string",
+        ["constraint", "value", "limit", "op"],
+        constraint="string",
         value="number",
         limit="number",
         op={"type": "string", "enum": [">=", "<=", ">", "<", "==", "!="]},
@@ -427,8 +427,9 @@ async def run_tool(
     if name == "assert_constraint":
       if constraint_gate is None:
         return "error: constraint gate unavailable"
+      c_name = str(args.get("constraint") or args.get("name") or "")
       passed, msg = constraint_gate.assert_constraint(
-          str(args["name"]),
+          c_name,
           float(args["value"]),
           float(args["limit"]),
           str(args["op"]),
@@ -436,7 +437,7 @@ async def run_tool(
           source=str(args.get("source", "")),
       )
       memory.record(
-          f"cst:{args['name']}",
+          f"cst:{c_name}",
           msg,
           kind="anchor" if passed else "diagnostic",
           pinned=passed,
