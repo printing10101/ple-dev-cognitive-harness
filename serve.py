@@ -66,7 +66,9 @@ PLANNER = (
     " deliverable paths, and key numeric limits so they survive compaction."
     " Output a concise plan: (1) exact deliverable paths, archive names,"
     " sheets/layers, and formats; (2) exact input documents to parse; (3)"
-    " governing engineering formulas and hard constraints."
+    " governing engineering formulas and explicit hard inequality/equality"
+    " constraints (e.g. capacity >= demand, DCR <= 1.0, clearance >= min) to"
+    " solve deterministically in Python."
 )
 
 WORKER = (
@@ -79,17 +81,24 @@ WORKER = (
     " placeholder numbers. IMPORTANT: Whenever you extract verified numeric"
     " parameters, governing clauses, weather percentiles, or plant/equipment"
     " limits, immediately call pin_fact(key, value) so they survive context"
-    " compaction. Build early: write and run a working builder script to"
-    " produce a complete draft deliverable on disk within your first ~25 tool"
-    " calls (do NOT spend 50+ turns only reading), then verify every hard"
-    " constraint margin is >= 0 (zero negative electrical/water/structural/"
-    " clearance margins) and all numbers match across files. Write each"
-    " deliverable exactly where and in the format the task asks (if .zip,"
-    " verify its exact internal filenames, Excel cells/formulas, and DXF"
-    " layers/entities via Python). If a deliverable is a Python script (e.g."
-    " solution.py), test running it from /tmp (cd /tmp && python3 <script>)"
-    " so it exits 0 cleanly. When done, reply without calling a tool: a short"
-    " summary of each deliverable, where it is, and the verified key numbers."
+    " compaction. CONSTRAINT-FIRST SOLVING: Do NOT hand-tweak coupled numbers"
+    " by guesswork—encode all governing physics/code requirements into a Python"
+    " solver (scipy/LP/constrained search, or 3D AABB/grid routing for spatial"
+    " tasks) so the output is constructed directly inside the feasible domain."
+    " Call assert_constraint(name, value, limit, op, unit, source) for every"
+    " governing hard constraint after computing your solution (any negative"
+    " margin will block submission until resolved). Build early: write and run"
+    " a working builder script to produce a complete draft deliverable on disk"
+    " within your first ~25 tool calls (do NOT spend 50+ turns only reading)."
+    " Before finishing, write a fast self-check script to"
+    " /tmp/_ple_verify_constraints.py (outside {workdir} so workspace stays"
+    " clean) that reloads your final deliverables on disk and asserts all hard"
+    " margins >= 0, zero Excel formula errors, and cross-file consistency, and"
+    " verify it exits 0. Write each deliverable exactly where and in the format"
+    " the task asks. If a deliverable is a Python script (e.g. solution.py),"
+    " test running it from /tmp (cd /tmp && python3 <script>) so it exits 0"
+    " cleanly. When done, reply without calling a tool: a short summary of each"
+    " deliverable, where it is, and the verified key numbers."
 )
 
 VERIFIER = (
@@ -145,6 +154,17 @@ BASE_TOOLS = [
         "Pin a verified engineering parameter, clause, or numeric constraint into persistent slot memory so it survives context compaction.",
         key="string",
         value="string",
+    ),
+    tool(
+        "assert_constraint",
+        "Deterministically evaluate and record a hard engineering constraint (e.g. capacity >= demand, DCR <= 1.0, clearance >= min). Returns exact signed margin and PASS/VIOLATION; any active VIOLATION blocks finalization.",
+        ["name", "value", "limit", "op"],
+        name="string",
+        value="number",
+        limit="number",
+        op={"type": "string", "enum": [">=", "<=", ">", "<", "==", "!="]},
+        unit="string",
+        source="string",
     ),
     tool(
         "write_file",
@@ -338,6 +358,7 @@ async def run_tool(
     memory: harness.SlotMemoryManager,
     mcp: MCPRegistry,
     pending_images: list[tuple[str, str]] | None = None,
+    constraint_gate: harness.ConstraintFeasibilityGate | None = None,
 ):
   name = fn["name"]
   try:
@@ -403,6 +424,24 @@ async def run_tool(
       return f"Loaded image {img_path} ({len(raw) // 1024} KB); attached below."
     if name == "pin_fact":
       return memory.pin_fact(str(args["key"]), str(args["value"]))
+    if name == "assert_constraint":
+      if constraint_gate is None:
+        return "error: constraint gate unavailable"
+      passed, msg = constraint_gate.assert_constraint(
+          str(args["name"]),
+          float(args["value"]),
+          float(args["limit"]),
+          str(args["op"]),
+          unit=str(args.get("unit", "")),
+          source=str(args.get("source", "")),
+      )
+      memory.record(
+          f"cst:{args['name']}",
+          msg,
+          kind="anchor" if passed else "diagnostic",
+          pinned=passed,
+      )
+      return msg
     if name == "write_file":
       written = await session.write_file(args["path"], args["content"])
       memory.on_changepoint(reason=f"rewrote {args['path']}")
@@ -523,6 +562,7 @@ async def agent(
     gate: harness.BudgetGate | None = None,
     final: bool = False,
     max_turns: int | None = None,
+    constraint_gate: harness.ConstraintFeasibilityGate | None = None,
 ):
   nudges, head, waits, turn_idx = 0, "", iter(RETRY_WAITS), 0
   warned_budget = False
@@ -641,7 +681,12 @@ async def agent(
           f"{call['function']['name']} {call['function']['arguments'][:200]}"
       )
       content = await run_tool(
-          session, call["function"], memory, mcp, pending_images
+          session,
+          call["function"],
+          memory,
+          mcp,
+          pending_images,
+          constraint_gate=constraint_gate,
       )
       messages.append(
           {"role": "tool", "tool_call_id": call["id"], "content": content}
@@ -686,9 +731,40 @@ async def agent(
 
 
 async def run_deterministic_precheck(
-    session, memory: harness.SlotMemoryManager
+    session,
+    memory: harness.SlotMemoryManager,
+    constraint_gate: harness.ConstraintFeasibilityGate | None = None,
 ) -> tuple[bool, str]:
-  """Runs any deliverable .py scripts in an isolated /tmp directory."""
+  """Runs hard-constraint feasibility gate, deliverable audit, and isolated .py check."""
+  notes: list[str] = []
+  failures: list[str] = []
+
+  if constraint_gate is not None and constraint_gate.enabled:
+    violations = constraint_gate.violations()
+    if violations:
+      v_lines = [
+          f"- {v.name}: {v.value:g} {v.op} {v.limit:g} (margin={v.margin:+.6g} {v.unit})".strip()
+          for v in violations
+      ]
+      failures.append(
+          "Hard-Constraint Feasibility Gate VIOLATION (re-solve inside feasible domain):\n"
+          + "\n".join(v_lines)
+      )
+    elif constraint_gate.records:
+      notes.append(
+          f"Hard-Constraint Gate PASSED ({len(constraint_gate.records)} asserted constraint(s))"
+      )
+
+  audit_cmd = harness.build_deliverable_audit_cmd()
+  audit_res = await session.exec(audit_cmd)
+  if audit_res["exit_code"] != 0:
+    failures.append(
+        f"Deliverable/Constraint Script Audit FAILED (exit {audit_res['exit_code']}):\n"
+        f"{audit_res['output'][-2500:]}"
+    )
+  else:
+    notes.append("Deliverable/Constraint Script Audit PASSED")
+
   find_res = await session.exec(
       "find . -maxdepth 4 -path '*/output/*.py' -type f 2>/dev/null | head -n 10"
   )
@@ -709,18 +785,22 @@ async def run_deterministic_precheck(
     abs_p = p if os.path.isabs(p) else os.path.normpath(os.path.join(session.workdir, p))
     if abs_p not in resolved:
       resolved.append(abs_p)
-  if not resolved:
-    return True, "no deliverable .py scripts found"
-  cmd = harness.build_isolated_py_check_cmd(resolved)
-  res = await session.exec(cmd)
-  if res["exit_code"] != 0:
-    msg = (
-        f"Deterministic isolated execution precheck FAILED (exit {res['exit_code']}):\n"
-        f"{res['output'][-3000:]}"
-    )
+  if resolved:
+    cmd = harness.build_isolated_py_check_cmd(resolved)
+    res = await session.exec(cmd)
+    if res["exit_code"] != 0:
+      failures.append(
+          f"Isolated .py precheck FAILED (exit {res['exit_code']}):\n"
+          f"{res['output'][-2500:]}"
+      )
+    else:
+      notes.append(f"Isolated .py precheck PASSED ({len(resolved)} script(s))")
+
+  if failures:
+    msg = "\n\n".join(failures)
     memory.record("precheck_fail", msg[:400], kind="diagnostic")
     return False, msg
-  return True, f"Deterministic isolated execution precheck PASSED ({len(resolved)} script(s))"
+  return True, "; ".join(notes) or "no deliverable checks needed"
 
 
 async def solve(session):
@@ -739,11 +819,14 @@ async def solve(session):
       max_slots=cfg.max_memory_slots,
   )
   polarizer = harness.DomainPolarizer(enabled=cfg.enable_domain_polarization)
+  constraint_gate = harness.ConstraintFeasibilityGate(
+      enabled=cfg.enable_constraint_gate
+  )
 
   mcp = MCPRegistry(session)
   await mcp.connect()
   all_tools = BASE_TOOLS + mcp.extra_functions
-  read_only_tools = BASE_TOOLS[:4] + mcp.extra_functions
+  read_only_tools = BASE_TOOLS[:5] + mcp.extra_functions
 
   total = session.time_left()
   effective_total = total if total is not None else 3600.0
@@ -769,9 +852,11 @@ async def solve(session):
       mcp,
       gate=gate,
       max_turns=8,
+      constraint_gate=constraint_gate,
   )
   domain = polarizer.detect_domain(task, file_tree, plan)
   checklist = polarizer.checklist_for(domain)
+  solver_hint = polarizer.solver_hint_for(domain)
   memory.record("plan_anchor", plan[:400], kind="anchor", pinned=True)
   await session.log(
       f"ablation={cfg} domain={domain} mcp_tools={len(mcp.tools_map)} plan={plan[:800]}"
@@ -780,7 +865,8 @@ async def solve(session):
   pinned_block = memory.format_context()
   work_prompt = (
       f"{task}\n\n## Workspace Files\n{file_tree}\n\n"
-      f"## Plan\n{plan}\n\n## Domain Checklist ({domain})\n{checklist}"
+      f"## Plan\n{plan}\n\n## Domain Checklist ({domain})\n{checklist}\n\n"
+      f"## Constraint-First Solver Strategy ({domain})\n{solver_hint}"
   )
   if pinned_block:
     work_prompt += f"\n\n## {pinned_block}"
@@ -797,6 +883,7 @@ async def solve(session):
       gate=gate,
       final=True,
       max_turns=110,
+      constraint_gate=constraint_gate,
   )
 
   left = session.time_left()
@@ -809,26 +896,29 @@ async def solve(session):
     for round_idx in range(pre_decision.max_fix_rounds + 1):
       precheck_ok = True
       precheck_note = ""
-      if cfg.enable_exec_precheck:
+      if cfg.enable_exec_precheck or cfg.enable_constraint_gate:
         precheck_ok, precheck_note = await run_deterministic_precheck(
-            session, memory
+            session, memory, constraint_gate=constraint_gate
         )
         await session.log(f"precheck_r{round_idx}={precheck_ok}: {precheck_note[:600]}")
 
       if not precheck_ok:
         verdict = (
-            "1. CRITICAL RUNTIME FAILURE in deliverable Python script when "
-            "executed standalone from /tmp:\n"
+            "1. CRITICAL DETERMINISTIC PRECHECK / HARD-CONSTRAINT FAILURE:\n"
             f"{precheck_note}\n"
-            "Fix the script so it runs cleanly from any working directory with exit code 0."
+            "Fix every hard-constraint violation, Excel/archive error, or runtime "
+            "failure by re-solving inside the feasible domain before finalizing."
         )
       else:
         mem_block = memory.format_context()
+        cst_block = constraint_gate.format_summary()
         review = (
             f"## Task\n{task}\n\n## Domain Checklist ({domain})\n{checklist}"
             f"\n\n## Deterministic Precheck\n{precheck_note}"
             f"\n\n## Plan\n{plan}\n\n## Engineer Summary\n{summary}"
         )
+        if cst_block:
+          review += f"\n\n## {cst_block}"
         if mem_block:
           review += f"\n\n## {mem_block}"
         verdict = await agent(
@@ -840,6 +930,7 @@ async def solve(session):
             mcp,
             gate=gate,
             max_turns=12,
+            constraint_gate=constraint_gate,
         )
       await session.log(f"verifier_round_{round_idx}={verdict[:800]}")
       memory.record(f"verdict_r{round_idx}", verdict[:400], kind="diagnostic")
@@ -874,6 +965,7 @@ async def solve(session):
               gate=gate,
               final=True,
               max_turns=45,
+              constraint_gate=constraint_gate,
           )
           or summary
       )
@@ -881,7 +973,8 @@ async def solve(session):
   await session.log(
       f"harness_stats verify_calls={gate.verify_calls} fix_rounds={gate.fix_rounds} "
       f"in_tokens={gate.input_tokens_used} out_tokens={gate.output_tokens_used} "
-      f"mem_evicted={memory.evicted_count} mem_resets={memory.reset_count}"
+      f"mem_evicted={memory.evicted_count} mem_resets={memory.reset_count} "
+      f"constraints={len(constraint_gate.records)} violations={len(constraint_gate.violations())}"
   )
   return summary or session.final_message
 

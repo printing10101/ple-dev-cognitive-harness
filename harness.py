@@ -44,6 +44,9 @@ class AblationConfig:
   enable_exec_precheck: bool = field(
       default_factory=lambda: _env_flag("PLE_ENABLE_EXEC_PRECHECK", True)
   )
+  enable_constraint_gate: bool = field(
+      default_factory=lambda: _env_flag("PLE_ENABLE_CONSTRAINT_GATE", True)
+  )
   max_memory_slots: int = field(
       default_factory=lambda: int(os.environ.get("PLE_MAX_MEMORY_SLOTS", "24"))
   )
@@ -433,6 +436,35 @@ class DomainPolarizer:
       ),
   }
 
+  _SOLVER_HINTS: dict[str, str] = {
+      "mechanical": (
+          "Encode thermal/hydraulic/LCC balance and capacity margins (>= 0) in a "
+          "Python solver (scipy/LP/grid search) before writing deliverables; for "
+          "3D IFC/MEP routing, build an AABB obstacle clearance map and route "
+          "only through clash-free corridors."
+      ),
+      "electrical": (
+          "Encode kVA/kW demand, ampacity derating, voltage-drop limits, and "
+          "short-circuit/breaker ratings as explicit Python inequality checks "
+          "so every selected conductor/equipment lies strictly in the feasible set."
+      ),
+      "structural": (
+          "Encode ASCE/AISC/ACI load combinations, diaphragm/member demand-to-"
+          "capacity ratios (DCR <= 1.0), and drift/deflection limits in a Python "
+          "solver so every governing member passes with non-negative margin."
+      ),
+      "civil": (
+          "Encode bearing capacity, settlement, hydraulic/drainage slope, and "
+          "cut/fill balance bounds as explicit Python constraints and solve "
+          "inside the feasible region before exporting drawings/tables."
+      ),
+      "general": (
+          "Formulate all governing engineering requirements as explicit Python "
+          "equalities/inequalities and solve inside the feasible domain before "
+          "exporting final deliverables."
+      ),
+  }
+
   def __init__(self, *, enabled: bool = True) -> None:
     self.enabled = enabled
 
@@ -455,6 +487,135 @@ class DomainPolarizer:
       return self._CHECKLISTS["general"]
     return self._CHECKLISTS.get(domain, self._CHECKLISTS["general"])
 
+  def solver_hint_for(self, domain: str) -> str:
+    """Returns the constraint-first solver guidance for the detected domain."""
+    if not self.enabled:
+      return self._SOLVER_HINTS["general"]
+    return self._SOLVER_HINTS.get(domain, self._SOLVER_HINTS["general"])
+
+
+@dataclass
+class ConstraintRecord:
+  """Single hard engineering constraint evaluated deterministically."""
+
+  name: str
+  value: float
+  limit: float
+  op: str
+  unit: str
+  source: str
+  margin: float
+  passed: bool
+
+
+class ConstraintFeasibilityGate:
+  """Deterministic hard-constraint feasibility gate (NullSpace-inspired).
+
+  Replaces soft prompt-only reminders with explicit numerical feasibility
+  assertions so negative margins are caught deterministically before paying
+  for LLM verification or submitting infeasible designs.
+  """
+
+  _VALID_OPS = (">=", "<=", ">", "<", "==", "!=")
+
+  def __init__(self, *, enabled: bool = True) -> None:
+    self.enabled = enabled
+    self.records: dict[str, ConstraintRecord] = {}
+
+  def assert_constraint(
+      self,
+      name: str,
+      value: float,
+      limit: float,
+      op: str = ">=",
+      *,
+      unit: str = "",
+      source: str = "",
+      tol: float = 1e-6,
+  ) -> tuple[bool, str]:
+    """Evaluates and records a hard constraint, returning (passed, message)."""
+    clean_name = re.sub(r"[^A-Za-z0-9_.:/-]", "_", (name or "").strip())[:80]
+    if not clean_name:
+      return False, "error: constraint name must be non-empty"
+    op_clean = (op or "").strip()
+    if op_clean not in self._VALID_OPS:
+      return (
+          False,
+          f"error: unsupported op {op_clean!r}; use one of {self._VALID_OPS}",
+      )
+    val = float(value)
+    lim = float(limit)
+    eps = max(0.0, float(tol))
+    if op_clean == ">=":
+      margin = val - lim
+      passed = val >= lim - eps
+    elif op_clean == "<=":
+      margin = lim - val
+      passed = val <= lim + eps
+    elif op_clean == ">":
+      margin = val - lim
+      passed = val > lim
+    elif op_clean == "<":
+      margin = lim - val
+      passed = val < lim
+    elif op_clean == "==":
+      margin = eps - abs(val - lim)
+      passed = abs(val - lim) <= eps
+    else:  # !=
+      margin = abs(val - lim)
+      passed = abs(val - lim) > eps
+
+    rec = ConstraintRecord(
+        name=clean_name,
+        value=val,
+        limit=lim,
+        op=op_clean,
+        unit=(unit or "").strip()[:32],
+        source=(source or "").strip()[:120],
+        margin=margin,
+        passed=passed,
+    )
+    self.records[clean_name] = rec
+    status = "PASS" if passed else "VIOLATION"
+    unit_s = f" {rec.unit}" if rec.unit else ""
+    msg = (
+        f"[{status}] {rec.name}: {val:g}{unit_s} {op_clean} {lim:g}{unit_s} "
+        f"(margin={margin:+.6g}{unit_s})"
+    )
+    if not passed:
+      msg += " — INFEASIBLE: project/re-solve into feasible domain before finalizing."
+    return passed, msg
+
+  def violations(self) -> list[ConstraintRecord]:
+    if not self.enabled:
+      return []
+    return [r for r in self.records.values() if not r.passed]
+
+  def all_passed(self) -> bool:
+    return not self.violations()
+
+  def format_summary(self) -> str:
+    if not self.enabled or not self.records:
+      return ""
+    passed_cnt = sum(1 for r in self.records.values() if r.passed)
+    failed = self.violations()
+    lines = [
+        f"Hard-Constraint Feasibility Gate ({passed_cnt}/{len(self.records)} passed):"
+    ]
+    for r in self.records.values():
+      tag = "PASS" if r.passed else "VIOLATION"
+      u = f" {r.unit}" if r.unit else ""
+      src = f" [{r.source}]" if r.source else ""
+      lines.append(
+          f"- [{tag}] {r.name}: {r.value:g}{u} {r.op} {r.limit:g}{u} "
+          f"(margin={r.margin:+.6g}{u}){src}"
+      )
+    if failed:
+      lines.append(
+          f"BLOCKED: {len(failed)} hard constraint(s) currently violated."
+      )
+    return "\n".join(lines)
+
 
 def build_isolated_py_check_cmd(script_paths: Iterable[str]) -> str:
   """Builds a bash command to run .py deliverables in an isolated /tmp dir."""
@@ -467,4 +628,63 @@ def build_isolated_py_check_cmd(script_paths: Iterable[str]) -> str:
       "(cd \"$TMPD\" && timeout 45 python3 \"$f\") || exit 1; "
       "fi; done"
   )
+
+
+def build_deliverable_audit_cmd(
+    verify_script: str = "/tmp/_ple_verify_constraints.py",
+) -> str:
+  """Builds a fast deterministic audit command for /tmp constraint script + zips/xlsx."""
+  py_code = (
+      "import io, os, subprocess, sys, zipfile\n"
+      f"vs = {verify_script!r}\n"
+      "errs = []\n"
+      "if os.path.isfile(vs):\n"
+      "    r = subprocess.run([sys.executable, vs], capture_output=True, text=True, timeout=45)\n"
+      "    print('=== VERIFY_CONSTRAINTS ===')\n"
+      "    if r.stdout: print(r.stdout[-1500:])\n"
+      "    if r.returncode != 0:\n"
+      "        errs.append(f'{vs} failed (exit {r.returncode}): {(r.stderr or r.stdout)[-1000:]}')\n"
+      "bad_tokens = {'#REF!', '#NAME?', '#DIV/0!', '#VALUE!', '#N/A', '#NUM!'}\n"
+      "try:\n"
+      "    import openpyxl\n"
+      "except Exception:\n"
+      "    openpyxl = None\n"
+      "def check_xlsx(data, label):\n"
+      "    if openpyxl is None: return\n"
+      "    try:\n"
+      "        wb = openpyxl.load_workbook(io.BytesIO(data), data_only=True)\n"
+      "        for ws in wb.worksheets:\n"
+      "            for row in ws.iter_rows(values_only=True):\n"
+      "                for v in row:\n"
+      "                    if isinstance(v, str) and v.strip() in bad_tokens:\n"
+      "                        errs.append(f'{label}:{ws.title} contains Excel error {v.strip()}')\n"
+      "                        return\n"
+      "    except Exception as e:\n"
+      "        errs.append(f'{label} unreadable xlsx: {e}')\n"
+      "for root, dirs, files in os.walk('.'):\n"
+      "    dirs[:] = [d for d in dirs if not d.startswith('.') and d not in ('venv', '__pycache__', 'node_modules')]\n"
+      "    rel_root = os.path.relpath(root, '.')\n"
+      "    in_output = ('output' in rel_root.lower()) or rel_root == '.'\n"
+      "    if not in_output: continue\n"
+      "    for fn in sorted(files):\n"
+      "        p = os.path.join(root, fn)\n"
+      "        low = fn.lower()\n"
+      "        if low.endswith('.zip'):\n"
+      "            try:\n"
+      "                with zipfile.ZipFile(p) as zf:\n"
+      "                    bad = zf.testzip()\n"
+      "                    if bad: errs.append(f'{p}: corrupt zip entry {bad}')\n"
+      "                    for name in zf.namelist():\n"
+      "                        if name.lower().endswith('.xlsx'):\n"
+      "                            check_xlsx(zf.read(name), f'{p}!{name}')\n"
+      "            except Exception as e:\n"
+      "                errs.append(f'{p} unreadable zip: {e}')\n"
+      "        elif low.endswith('.xlsx') and ('output' in rel_root.lower() or 'submission' in low):\n"
+      "            with open(p, 'rb') as fh: check_xlsx(fh.read(), p)\n"
+      "if errs:\n"
+      "    print('DELIVERABLE_AUDIT_FAILED:\\n' + '\\n'.join(errs[:15]))\n"
+      "    sys.exit(1)\n"
+      "print('DELIVERABLE_AUDIT_PASSED')\n"
+  )
+  return f"python3 -c {py_code!r}"
 
