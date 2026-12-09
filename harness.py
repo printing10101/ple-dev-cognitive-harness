@@ -15,6 +15,7 @@ resource-bounded cognitive control and developmental agent theory:
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass, field
 import os
 import re
@@ -369,10 +370,11 @@ class DomainPolarizer:
       ),
       "electrical": (
           "voltage",
-          "amp",
+          "ampacity",
           "cable",
           "breaker",
-          "panel",
+          "panelboard",
+          "switchboard",
           "transformer",
           "switchgear",
           "nec",
@@ -380,6 +382,12 @@ class DomainPolarizer:
           "short-circuit",
           "grounding",
           "energization",
+          "conveyance",
+          "feeder",
+          "conduit",
+          "duct bank",
+          "13.8 kv",
+          "division 26",
       ),
       "structural": (
           "beam",
@@ -394,7 +402,18 @@ class DomainPolarizer:
           "concrete",
           "aisc",
           "aci",
+          "asce",
           "eor",
+          "diaphragm",
+          "shear wall",
+          "shear-wall",
+          "roof deck",
+          "pier",
+          "chord",
+          "collector",
+          "deflection",
+          "drift",
+          "tilt-up",
       ),
       "civil": (
           "grading",
@@ -686,5 +705,6 @@ def build_deliverable_audit_cmd(
       "    sys.exit(1)\n"
       "print('DELIVERABLE_AUDIT_PASSED')\n"
   )
-  return f"python3 -c {py_code!r}"
+  b64 = base64.b64encode(py_code.encode("utf-8")).decode("ascii")
+  return f"python3 -c \"import base64; exec(base64.b64decode('{b64}').decode('utf-8'))\""
 
