@@ -1,7 +1,6 @@
 # Dev-Cognitive-Harness: Resource-Bounded Engineering Control with Hard-Constraint Feasibility Gating for PLE
 
-> **GitHub Repository**: `<YOUR_GITHUB_REPO_URL>`  
-> **Submission Commit SHA**: `<UPDATE_AFTER_FINAL_COMMIT>`  
+> **GitHub Repository**: https://github.com/printing10101/ple-dev-cognitive-harness  
 > **Target Stage 2 Model**: `google-cloud/gemini-4-neon` (`reasoning_effort="high"`)  
 > **License**: Apache-2.0
 
