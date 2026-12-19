@@ -553,6 +553,63 @@ def conversation(system, session, prompt, mcp_note=""):
   ]
 
 
+def aggregate_stream_chunks(chunks: list[Any]) -> tuple[dict[str, Any], str | None, Any]:
+  """Aggregates OpenAI Chat Completions stream chunks into (turn_dict, finish_reason, usage)."""
+  content_parts: list[str] = []
+  tc_map: dict[int, dict[str, Any]] = {}
+  finish_reason: str | None = None
+  usage = None
+  for chunk in chunks:
+    if getattr(chunk, "usage", None) is not None:
+      usage = chunk.usage
+    choices = getattr(chunk, "choices", None) or []
+    if not choices:
+      continue
+    ch = choices[0]
+    if getattr(ch, "finish_reason", None):
+      finish_reason = ch.finish_reason
+    delta = getattr(ch, "delta", None)
+    if delta is None:
+      continue
+    if getattr(delta, "content", None):
+      content_parts.append(delta.content)
+    for tc in getattr(delta, "tool_calls", None) or []:
+      idx = getattr(tc, "index", 0) or 0
+      entry = tc_map.setdefault(
+          idx,
+          {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+      )
+      if getattr(tc, "id", None):
+        entry["id"] = tc.id
+      fn = getattr(tc, "function", None)
+      if fn is not None:
+        if getattr(fn, "name", None):
+          entry["function"]["name"] += fn.name
+        if getattr(fn, "arguments", None):
+          entry["function"]["arguments"] += fn.arguments
+  turn: dict[str, Any] = {"role": "assistant", "content": "".join(content_parts)}
+  if tc_map:
+    turn["tool_calls"] = [tc_map[k] for k in sorted(tc_map)]
+  return turn, finish_reason, usage
+
+
+async def call_model_streaming(kwargs: dict[str, Any], timeout: float | None):
+  """Calls chat.completions with streaming keepalive to avoid 30-min idle drops."""
+  stream_kwargs = {
+      **kwargs,
+      "stream": True,
+      "stream_options": {"include_usage": True},
+  }
+  async def _collect():
+    chunks = []
+    stream = await client.chat.completions.create(**stream_kwargs)
+    async for chunk in stream:
+      chunks.append(chunk)
+    return aggregate_stream_chunks(chunks)
+
+  return await asyncio.wait_for(_collect(), timeout)
+
+
 async def agent(
     session,
     messages,
@@ -565,6 +622,7 @@ async def agent(
     max_turns: int | None = None,
     constraint_gate: harness.ConstraintFeasibilityGate | None = None,
     stagnation: harness.SequentialStagnationDetector | None = None,
+    coverage: harness.DocumentCoverageTracker | None = None,
 ):
   nudges, head, waits, turn_idx = 0, "", iter(RETRY_WAITS), 0
   warned_budget = False
@@ -627,10 +685,7 @@ async def agent(
     if SEND_EFFORT:
       kwargs["reasoning_effort"] = EFFORT
     try:
-      reply = await asyncio.wait_for(
-          client.chat.completions.create(**kwargs),
-          timeout,
-      )
+      turn, finish_reason, usage = await call_model_streaming(kwargs, timeout)
     except asyncio.TimeoutError:
       if wrap_up:
         return head
@@ -640,33 +695,29 @@ async def agent(
         continue
       raise
     waits = iter(RETRY_WAITS)
-    if reply.usage:
-      details = getattr(reply.usage, "prompt_tokens_details", None)
+    if usage:
+      details = getattr(usage, "prompt_tokens_details", None)
       await session.usage(
           MODEL,
-          reply.usage.prompt_tokens,
-          reply.usage.completion_tokens,
+          usage.prompt_tokens,
+          usage.completion_tokens,
           getattr(details, "cached_tokens", 0) or 0,
       )
       if gate is not None:
-        gate.add_usage(
-            reply.usage.prompt_tokens, reply.usage.completion_tokens
-        )
-      if reply.usage.prompt_tokens >= COMPACT_AT_TOKENS:
+        gate.add_usage(usage.prompt_tokens, usage.completion_tokens)
+      if usage.prompt_tokens >= COMPACT_AT_TOKENS:
         await compact_history(session, messages, memory)
-    message, cut = (
-        reply.choices[0].message,
-        reply.choices[0].finish_reason == "length",
-    )
-    text = head + (message.content or "")
+    cut = finish_reason == "length"
+    msg_content = turn.get("content") or ""
+    msg_tool_calls = turn.get("tool_calls") or []
+    text = head + msg_content
     if final and text:
       session.final_message = text
-    turn = message.model_dump(exclude_none=True)
-    if wrap_up or not message.tool_calls:
+    if wrap_up or not msg_tool_calls:
       turn.pop("tool_calls", None)
-      if message.content:
+      if msg_content:
         messages.append(turn)
-      if wrap_up or (message.content and not cut) or nudges == MAX_NUDGES:
+      if wrap_up or (msg_content and not cut) or nudges == MAX_NUDGES:
         return text
       nudges, head = nudges + 1, text
       messages.append({
@@ -679,6 +730,8 @@ async def agent(
       })
       continue
     nudges, head = 0, ""
+    if not turn.get("content"):
+      turn.pop("content", None)
     messages.append(turn)
     pending_images: list[tuple[str, str]] = []
     stagnation_alarm_msg = ""
@@ -686,6 +739,12 @@ async def agent(
       await session.log(
           f"{call['function']['name']} {call['function']['arguments'][:200]}"
       )
+      if coverage is not None and call["function"]["name"] in (
+          "read_file",
+          "view_image",
+          "bash",
+      ):
+        coverage.record_access(call["function"]["arguments"])
       content = await run_tool(
           session,
           call["function"],
@@ -871,6 +930,7 @@ async def solve(session):
   stagnation = harness.SequentialStagnationDetector(
       enabled=cfg.enable_stagnation_detector
   )
+  coverage = harness.DocumentCoverageTracker(enabled=cfg.enable_coverage_audit)
 
   mcp = MCPRegistry(session)
   await mcp.connect()
@@ -893,6 +953,7 @@ async def solve(session):
     idx_res = await session.exec(harness.build_corpus_index_cmd())
     if idx_res.get("exit_code") == 0:
       corpus_digest = idx_res.get("output", "").strip()
+      coverage.load_from_digest(corpus_digest)
   plan_input = task
   if file_tree:
     plan_input = f"{task}\n\n## Workspace Files (auto-discovered)\n{file_tree}"
@@ -913,6 +974,7 @@ async def solve(session):
       gate=gate,
       max_turns=8,
       constraint_gate=constraint_gate,
+      coverage=coverage,
   )
   domain = polarizer.detect_domain(task, file_tree, plan)
   checklist = polarizer.checklist_for(domain)
@@ -951,6 +1013,7 @@ async def solve(session):
       max_turns=110,
       constraint_gate=constraint_gate,
       stagnation=stagnation,
+      coverage=coverage,
   )
 
   left = session.time_left()
@@ -993,6 +1056,9 @@ async def solve(session):
               "\n\n## Proxy Disagreement Audit (Prioritize Verifying These Anomalies First)\n"
               f"{proxy_report}"
           )
+        unread_report = coverage.format_unread_report()
+        if unread_report:
+          review += f"\n\n## {unread_report}"
         if cst_block:
           review += f"\n\n## {cst_block}"
         if mem_block:
@@ -1051,7 +1117,7 @@ async def solve(session):
       f"in_tokens={gate.input_tokens_used} out_tokens={gate.output_tokens_used} "
       f"mem_evicted={memory.evicted_count} mem_resets={memory.reset_count} "
       f"constraints={len(constraint_gate.records)} violations={len(constraint_gate.violations())} "
-      f"sr_alarms={stagnation.alarms}"
+      f"sr_alarms={stagnation.alarms} high_doc_cov={coverage.coverage_ratio():.2f}"
   )
   return summary or session.final_message
 

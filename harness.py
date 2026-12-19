@@ -57,6 +57,9 @@ class AblationConfig:
   enable_proxy_disagreement: bool = field(
       default_factory=lambda: _env_flag("PLE_ENABLE_PROXY_DISAGREEMENT", True)
   )
+  enable_coverage_audit: bool = field(
+      default_factory=lambda: _env_flag("PLE_ENABLE_COVERAGE_AUDIT", True)
+  )
   max_memory_slots: int = field(
       default_factory=lambda: int(os.environ.get("PLE_MAX_MEMORY_SLOTS", "24"))
   )
@@ -854,6 +857,41 @@ def build_proxy_disagreement_cmd(max_items: int = 15) -> str:
       "                with open(p, 'rb') as fh: scan_xlsx(fh.read(), p)\n"
       "            except Exception:\n"
       "                pass\n"
+      "        elif low.endswith('.ifc') and ('output' in rel_root.lower() or 'submission' in rel_root.lower() or 'submission' in low):\n"
+      "            try:\n"
+      "                import ifcopenshell, ifcopenshell.geom\n"
+      "                model = ifcopenshell.open(p)\n"
+      "                settings = ifcopenshell.geom.settings()\n"
+      "                mep_types = ('IfcPipeSegment', 'IfcDuctSegment', 'IfcCableCarrierSegment', 'IfcFlowSegment')\n"
+      "                obs_types = ('IfcBeam', 'IfcColumn', 'IfcSlab', 'IfcWall')\n"
+      "                def get_boxes(types):\n"
+      "                    boxes = []\n"
+      "                    for tp in types:\n"
+      "                        for el in model.by_type(tp)[:150]:\n"
+      "                            try:\n"
+      "                                shp = ifcopenshell.geom.create_shape(settings, el)\n"
+      "                                vs = shp.geometry.verts\n"
+      "                                xs, ys, zs = vs[0::3], vs[1::3], vs[2::3]\n"
+      "                                if xs:\n"
+      "                                    boxes.append((el.is_a() + '#' + str(el.id()), min(xs), min(ys), min(zs), max(xs), max(ys), max(zs)))\n"
+      "                            except Exception:\n"
+      "                                pass\n"
+      "                    return boxes\n"
+      "                mep_b = get_boxes(mep_types)\n"
+      "                obs_b = get_boxes(obs_types)\n"
+      "                tol = 0.005\n"
+      "                clashes = 0\n"
+      "                for m in mep_b:\n"
+      "                    for o in obs_b:\n"
+      "                        if (m[1]+tol < o[4] and m[4]-tol > o[1] and m[2]+tol < o[5] and m[5]-tol > o[2] and m[3]+tol < o[6] and m[6]-tol > o[3]):\n"
+      "                            clashes += 1\n"
+      "                            if clashes <= 8:\n"
+      "                                cx, cy, cz = (max(m[1],o[1])+min(m[4],o[4]))/2, (max(m[2],o[2])+min(m[5],o[5]))/2, (max(m[3],o[3])+min(m[6],o[6]))/2\n"
+      "                                findings.append(f'[IFC_CLASH] {p}: {m[0]} clashes with {o[0]} near ({cx:.2f}, {cy:.2f}, {cz:.2f})')\n"
+      "                if clashes > 8:\n"
+      "                    findings.append(f'[IFC_CLASH] {p}: {clashes} total MEP-vs-structure AABB clashes detected')\n"
+      "            except Exception:\n"
+      "                pass\n"
       "if findings:\n"
       "    print('PROXY_DISAGREEMENTS (' + str(len(findings)) + '):\\n' + '\\n'.join(findings[:max_items]))\n"
       "else:\n"
@@ -861,6 +899,75 @@ def build_proxy_disagreement_cmd(max_items: int = 15) -> str:
   )
   b64 = base64.b64encode(py_code.encode("utf-8")).decode("ascii")
   return f"python3 -c \"import base64; exec(base64.b64decode('{b64}').decode('utf-8'))\""
+
+
+class DocumentCoverageTracker:
+  """Tracks which [HIGH]-priority governing documents were actually read.
+
+  Closes the recall gap observed on 65-89 file engineering packages by
+  comparing the 0-token corpus index's [HIGH] governing docs against files
+  actually accessed via read_file/view_image/bash, and surfacing unread
+  governing docs before finalization.
+  """
+
+  def __init__(self, *, enabled: bool = True) -> None:
+    self.enabled = enabled
+    self.high_docs: list[str] = []
+    self.accessed: set[str] = set()
+
+  def load_from_digest(self, corpus_digest: str) -> int:
+    """Extracts [HIGH] document paths from the 0-token corpus index output."""
+    if not self.enabled or not corpus_digest:
+      return 0
+    seen = set(self.high_docs)
+    for line in corpus_digest.splitlines():
+      m = re.match(r"^\[HIGH\]\s+(.+?)\s+\(\d+KB\):", line.strip())
+      if m:
+        p = m.group(1).strip()
+        if p not in seen:
+          self.high_docs.append(p)
+          seen.add(p)
+    return len(self.high_docs)
+
+  def record_access(self, text: str) -> None:
+    """Marks any [HIGH] doc whose path or basename appears in a tool call."""
+    if not self.enabled or not text or not self.high_docs:
+      return
+    low = text.lower()
+    for p in self.high_docs:
+      if p in self.accessed:
+        continue
+      base = os.path.basename(p).lower()
+      norm = p.lstrip("./").lower()
+      if (base and base in low) or (norm and norm in low):
+        self.accessed.add(p)
+
+  def unread_high_docs(self) -> list[str]:
+    if not self.enabled:
+      return []
+    return [p for p in self.high_docs if p not in self.accessed]
+
+  def coverage_ratio(self) -> float:
+    if not self.high_docs:
+      return 1.0
+    return len(self.accessed) / len(self.high_docs)
+
+  def format_unread_report(self, max_items: int = 12) -> str:
+    unread = self.unread_high_docs()
+    if not self.enabled or not unread:
+      return ""
+    lines = [
+        f"High-Priority Document Coverage Audit ({len(self.accessed)}/{len(self.high_docs)} read; "
+        f"{len(unread)} UNREAD governing document(s)):"
+    ]
+    for p in unread[:max_items]:
+      lines.append(f"- [UNREAD_HIGH] {p}")
+    if len(unread) > max_items:
+      lines.append(f"- ... and {len(unread) - max_items} more in /tmp/_ple_corpus_index.txt")
+    lines.append(
+        "Verify whether any unread [HIGH] addendum/submittal/survey overrides design limits or findings."
+    )
+    return "\n".join(lines)
 
 
 def build_corpus_index_cmd(
@@ -1090,6 +1197,41 @@ def build_proxy_disagreement_cmd(max_items: int = 15) -> str:
       "                with open(p, 'rb') as fh: scan_xlsx(fh.read(), p)\n"
       "            except Exception:\n"
       "                pass\n"
+      "        elif low.endswith('.ifc') and ('output' in rel_root.lower() or 'submission' in rel_root.lower() or 'submission' in low):\n"
+      "            try:\n"
+      "                import ifcopenshell, ifcopenshell.geom\n"
+      "                model = ifcopenshell.open(p)\n"
+      "                settings = ifcopenshell.geom.settings()\n"
+      "                mep_types = ('IfcPipeSegment', 'IfcDuctSegment', 'IfcCableCarrierSegment', 'IfcFlowSegment')\n"
+      "                obs_types = ('IfcBeam', 'IfcColumn', 'IfcSlab', 'IfcWall')\n"
+      "                def get_boxes(types):\n"
+      "                    boxes = []\n"
+      "                    for tp in types:\n"
+      "                        for el in model.by_type(tp)[:150]:\n"
+      "                            try:\n"
+      "                                shp = ifcopenshell.geom.create_shape(settings, el)\n"
+      "                                vs = shp.geometry.verts\n"
+      "                                xs, ys, zs = vs[0::3], vs[1::3], vs[2::3]\n"
+      "                                if xs:\n"
+      "                                    boxes.append((el.is_a() + '#' + str(el.id()), min(xs), min(ys), min(zs), max(xs), max(ys), max(zs)))\n"
+      "                            except Exception:\n"
+      "                                pass\n"
+      "                    return boxes\n"
+      "                mep_b = get_boxes(mep_types)\n"
+      "                obs_b = get_boxes(obs_types)\n"
+      "                tol = 0.005\n"
+      "                clashes = 0\n"
+      "                for m in mep_b:\n"
+      "                    for o in obs_b:\n"
+      "                        if (m[1]+tol < o[4] and m[4]-tol > o[1] and m[2]+tol < o[5] and m[5]-tol > o[2] and m[3]+tol < o[6] and m[6]-tol > o[3]):\n"
+      "                            clashes += 1\n"
+      "                            if clashes <= 8:\n"
+      "                                cx, cy, cz = (max(m[1],o[1])+min(m[4],o[4]))/2, (max(m[2],o[2])+min(m[5],o[5]))/2, (max(m[3],o[3])+min(m[6],o[6]))/2\n"
+      "                                findings.append(f'[IFC_CLASH] {p}: {m[0]} clashes with {o[0]} near ({cx:.2f}, {cy:.2f}, {cz:.2f})')\n"
+      "                if clashes > 8:\n"
+      "                    findings.append(f'[IFC_CLASH] {p}: {clashes} total MEP-vs-structure AABB clashes detected')\n"
+      "            except Exception:\n"
+      "                pass\n"
       "if findings:\n"
       "    print('PROXY_DISAGREEMENTS (' + str(len(findings)) + '):\\n' + '\\n'.join(findings[:max_items]))\n"
       "else:\n"
@@ -1097,4 +1239,73 @@ def build_proxy_disagreement_cmd(max_items: int = 15) -> str:
   )
   b64 = base64.b64encode(py_code.encode("utf-8")).decode("ascii")
   return f"python3 -c \"import base64; exec(base64.b64decode('{b64}').decode('utf-8'))\""
+
+
+class DocumentCoverageTracker:
+  """Tracks which [HIGH]-priority governing documents were actually read.
+
+  Closes the recall gap observed on 65-89 file engineering packages by
+  comparing the 0-token corpus index's [HIGH] governing docs against files
+  actually accessed via read_file/view_image/bash, and surfacing unread
+  governing docs before finalization.
+  """
+
+  def __init__(self, *, enabled: bool = True) -> None:
+    self.enabled = enabled
+    self.high_docs: list[str] = []
+    self.accessed: set[str] = set()
+
+  def load_from_digest(self, corpus_digest: str) -> int:
+    """Extracts [HIGH] document paths from the 0-token corpus index output."""
+    if not self.enabled or not corpus_digest:
+      return 0
+    seen = set(self.high_docs)
+    for line in corpus_digest.splitlines():
+      m = re.match(r"^\[HIGH\]\s+(.+?)\s+\(\d+KB\):", line.strip())
+      if m:
+        p = m.group(1).strip()
+        if p not in seen:
+          self.high_docs.append(p)
+          seen.add(p)
+    return len(self.high_docs)
+
+  def record_access(self, text: str) -> None:
+    """Marks any [HIGH] doc whose path or basename appears in a tool call."""
+    if not self.enabled or not text or not self.high_docs:
+      return
+    low = text.lower()
+    for p in self.high_docs:
+      if p in self.accessed:
+        continue
+      base = os.path.basename(p).lower()
+      norm = p.lstrip("./").lower()
+      if (base and base in low) or (norm and norm in low):
+        self.accessed.add(p)
+
+  def unread_high_docs(self) -> list[str]:
+    if not self.enabled:
+      return []
+    return [p for p in self.high_docs if p not in self.accessed]
+
+  def coverage_ratio(self) -> float:
+    if not self.high_docs:
+      return 1.0
+    return len(self.accessed) / len(self.high_docs)
+
+  def format_unread_report(self, max_items: int = 12) -> str:
+    unread = self.unread_high_docs()
+    if not self.enabled or not unread:
+      return ""
+    lines = [
+        f"High-Priority Document Coverage Audit ({len(self.accessed)}/{len(self.high_docs)} read; "
+        f"{len(unread)} UNREAD governing document(s)):"
+    ]
+    for p in unread[:max_items]:
+      lines.append(f"- [UNREAD_HIGH] {p}")
+    if len(unread) > max_items:
+      lines.append(f"- ... and {len(unread) - max_items} more in /tmp/_ple_corpus_index.txt")
+    lines.append(
+        "Verify whether any unread [HIGH] addendum/submittal/survey overrides design limits or findings."
+    )
+    return "\n".join(lines)
 
