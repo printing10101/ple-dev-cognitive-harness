@@ -1,12 +1,11 @@
 name: dev-cognitive-harness
-model_api: openai-compatible/deepseek-flash
-model_base_url: https://api.deepseek.com/v1
+model_api: google-cloud/gemini-4-neon
 install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
-  MAX_OUTPUT_TOKENS: "12000"
+  MAX_OUTPUT_TOKENS: "16000"
   COMPACT_AT_TOKENS: "80000"
   PLE_MAX_MEMORY_SLOTS: "24"
   PLE_MAX_TASK_INPUT_TOKENS: "25000000"
@@ -16,3 +15,4 @@ env:
   PLE_ENABLE_DOMAIN_POLARIZATION: "1"
   PLE_ENABLE_EXEC_PRECHECK: "1"
   PLE_ENABLE_CONSTRAINT_GATE: "1"
+  PLE_ENABLE_CORPUS_INDEXER: "1"

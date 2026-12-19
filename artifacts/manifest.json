@@ -1,0 +1,65 @@
+{
+  "format": 1,
+  "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+  "created": "2026-12-09T09:44:34Z",
+  "harness": {
+    "name": "dev-cognitive-harness",
+    "model_api": "openai-compatible/deepseek-flash",
+    "tree": "0802cfde65a6babfb63eb45ca0049ac40b6dccffb77c676ba2c2bb5d48e7a189",
+    "files": {
+      ".gitignore": "100644 e9187cbddac61684ed06156305fa52db38025b27",
+      "LICENSE": "100644 261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64",
+      "harness.py": "100644 21d2f881102c895d1043cb5c321fe390428971f2",
+      "requirements.txt": "100644 13ba6dbe5a230d71da63dd42ee49e86f580056dc",
+      "serve.py": "100644 0a800c54f2275e30602aa32b22fedfd22ab51c0c",
+      "submission.yaml": "100644 4b29de153b044f8e53ae3d692a190684afa0115f",
+      "taskbridge.py": "100644 26cc3d6cf8dbcaed859731ce9a6881f4ca8bfe40"
+    },
+    "commit": "8f5bc097f5f6b6f030a471ec3b62ee30c3242bd6",
+    "dirty": false
+  },
+  "tasks": {
+    "heat-rejection-life-cycle-cost": {
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "run": "ds_heat-rejection-life-cycle-cost_20261209_135241",
+      "trial": "heat-rejection-life-cycle-cost__PiVjgfe",
+      "ended": "ok",
+      "reward": 0.228571,
+      "tree": "0f3930b39b94f0a558976dc35f42f2d386290727f287fed16c8e650f9f7281ec",
+      "files": {
+        "filesystem/final_batch4__mechanical_task3_ct_heat_lcc__blind/output/submission.zip": "0921db6ce2216eba634eeedac75a8f02bcb51833"
+      },
+      "final_message": "98b09a85184bbcdc08674ad64df47a16e2cb6563",
+      "deleted": [],
+      "skipped": []
+    },
+    "wind-diaphragm-shear": {
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "run": "ds_wind-diaphragm-shear_20261209_164604",
+      "trial": "wind-diaphragm-shear__HFR6S5b",
+      "ended": "ok",
+      "reward": 0.139683,
+      "tree": "16d52aec625713f7cb584474e64c5fd1d47e72ef58c002060ed82a6b0141c31a",
+      "files": {
+        "filesystem/final_batch4__structural_task5_wind_diaphragm_shear__blind/output/submission.zip": "416cdeb7be6f600f830cb0566788e86c9409433f"
+      },
+      "final_message": "1cf68405425e52f676302209ddfd24ac02e3611d",
+      "deleted": [],
+      "skipped": []
+    },
+    "mv-conveyance-study": {
+      "run": "ds_mv-conveyance-study_20261209_170943",
+      "trial": "mv-conveyance-study__Dd2YUwL",
+      "ended": "ok",
+      "reward": 0.125889,
+      "tree": "0802cfde65a6babfb63eb45ca0049ac40b6dccffb77c676ba2c2bb5d48e7a189",
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "files": {
+        "filesystem/final_batch4__electrical_task12_conveyance_study__blind/output/submission.zip": "aff668bd15fa1a9ffaf597b11b5b4aace87335cf"
+      },
+      "final_message": "b5535548bc480ffc484b356f43094b3b9d76b2d7",
+      "deleted": [],
+      "skipped": []
+    }
+  }
+}

@@ -48,6 +48,9 @@ class AblationConfig:
   enable_constraint_gate: bool = field(
       default_factory=lambda: _env_flag("PLE_ENABLE_CONSTRAINT_GATE", True)
   )
+  enable_corpus_indexer: bool = field(
+      default_factory=lambda: _env_flag("PLE_ENABLE_CORPUS_INDEXER", True)
+  )
   max_memory_slots: int = field(
       default_factory=lambda: int(os.environ.get("PLE_MAX_MEMORY_SLOTS", "24"))
   )
@@ -704,6 +707,111 @@ def build_deliverable_audit_cmd(
       "    print('DELIVERABLE_AUDIT_FAILED:\\n' + '\\n'.join(errs[:15]))\n"
       "    sys.exit(1)\n"
       "print('DELIVERABLE_AUDIT_PASSED')\n"
+  )
+  b64 = base64.b64encode(py_code.encode("utf-8")).decode("ascii")
+  return f"python3 -c \"import base64; exec(base64.b64decode('{b64}').decode('utf-8'))\""
+
+
+def build_corpus_index_cmd(
+    index_path: str = "/tmp/_ple_corpus_index.txt",
+    max_digest_chars: int = 6500,
+) -> str:
+  """Builds a 0-token deterministic corpus indexer command for input documents.
+
+  Scans workspace files (.pdf/.docx/.xlsx/.csv/.txt/.md/.json/.yaml), prioritizes
+  hidden governing documents (addenda, submittals, emails, geotech/surveys,
+  memos, criteria), writes a full index to /tmp/_ple_corpus_index.txt, and
+  prints a compact prioritized digest for Planner/Worker injection.
+  """
+  py_code = (
+      "import os, re, sys, zipfile, xml.etree.ElementTree as ET\n"
+      f"idx_path = {index_path!r}\n"
+      f"max_chars = {int(max_digest_chars)}\n"
+      "hi_re = re.compile(r'addend|rev|submittal|rfi|email|corresp|memo|criteria|spec|basis|geotech|soil|survey|tree|wage|schedule|weather|code|owner|amend|override|errata|note', re.I)\n"
+      "sig_re = re.compile(r'rev\\b|addend|submittal|shall|must|limit|max|min|cap\\b|budget|allowable|soil|water|wet.?bulb|wind|seismic|pickup|clearance|embed|tree|wage|override|supersed|govern|psf|plf|psi|gpm|kv|amp|usd|\\$', re.I)\n"
+      "exts = {'.txt', '.md', '.csv', '.json', '.yaml', '.yml', '.docx', '.xlsx', '.pdf'}\n"
+      "try:\n"
+      "    import openpyxl\n"
+      "except Exception:\n"
+      "    openpyxl = None\n"
+      "pdf_mod = None\n"
+      "for mod in ('pypdf', 'PyPDF2', 'fitz'):\n"
+      "    try:\n"
+      "        pdf_mod = __import__(mod)\n"
+      "        break\n"
+      "    except Exception:\n"
+      "        pass\n"
+      "files = []\n"
+      "for root, dirs, fns in os.walk('.'):\n"
+      "    depth = root.count(os.sep)\n"
+      "    dirs[:] = [d for d in sorted(dirs) if not d.startswith('.') and d.lower() not in ('output', 'submission', 'venv', '__pycache__', 'node_modules') and depth < 5]\n"
+      "    for fn in sorted(fns):\n"
+      "        ext = os.path.splitext(fn)[1].lower()\n"
+      "        if ext in exts:\n"
+      "            p = os.path.join(root, fn)\n"
+      "            prio = 0 if hi_re.search(p) else 1\n"
+      "            files.append((prio, p, ext))\n"
+      "files.sort(key=lambda x: (x[0], x[1]))\n"
+      "def extract_lines(p, ext):\n"
+      "    lines = []\n"
+      "    try:\n"
+      "        if ext in ('.txt', '.md', '.csv', '.json', '.yaml', '.yml'):\n"
+      "            with open(p, 'r', encoding='utf-8', errors='replace') as fh:\n"
+      "                raw = fh.read(24000).splitlines()\n"
+      "            lines = [l.strip() for l in raw if l.strip()]\n"
+      "        elif ext == '.docx':\n"
+      "            with zipfile.ZipFile(p) as zf:\n"
+      "                root = ET.fromstring(zf.read('word/document.xml'))\n"
+      "                ns = {'w': 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'}\n"
+      "                for para in root.findall('.//w:p', ns):\n"
+      "                    t = ''.join(x.text or '' for x in para.findall('.//w:t', ns)).strip()\n"
+      "                    if t: lines.append(t)\n"
+      "                    if len(lines) >= 80: break\n"
+      "        elif ext == '.xlsx' and openpyxl is not None:\n"
+      "            wb = openpyxl.load_workbook(p, read_only=True, data_only=True)\n"
+      "            lines.append('Sheets: ' + ', '.join(wb.sheetnames[:12]))\n"
+      "            for ws in wb.worksheets[:4]:\n"
+      "                for row in ws.iter_rows(max_row=3, max_col=12, values_only=True):\n"
+      "                    vals = [str(v).strip() for v in row if v is not None and str(v).strip()]\n"
+      "                    if vals: lines.append(f'[{ws.title}] ' + ' | '.join(vals[:8]))\n"
+      "            wb.close()\n"
+      "        elif ext == '.pdf' and pdf_mod is not None:\n"
+      "            if pdf_mod.__name__ == 'fitz':\n"
+      "                doc = pdf_mod.open(p)\n"
+      "                for pg in doc[:3]:\n"
+      "                    lines.extend(l.strip() for l in pg.get_text().splitlines() if l.strip())\n"
+      "                doc.close()\n"
+      "            else:\n"
+      "                rdr = pdf_mod.PdfReader(p)\n"
+      "                for pg in rdr.pages[:3]:\n"
+      "                    lines.extend(l.strip() for l in (pg.extract_text() or '').splitlines() if l.strip())\n"
+      "    except Exception as e:\n"
+      "        return [f'(parse skipped: {type(e).__name__})']\n"
+      "    out = []\n"
+      "    if lines:\n"
+      "        out.append(lines[0][:160])\n"
+      "    for l in lines[1:]:\n"
+      "        if sig_re.search(l):\n"
+      "            out.append(l[:180])\n"
+      "            if len(out) >= 3: break\n"
+      "    return out\n"
+      "entries = []\n"
+      "for prio, p, ext in files[:120]:\n"
+      "    tag = 'HIGH' if prio == 0 else 'DOC'\n"
+      "    sz = os.path.getsize(p) // 1024\n"
+      "    snips = extract_lines(p, ext)\n"
+      "    body = ' ; '.join(snips) if snips else '(no text preview)'\n"
+      "    entries.append(f'[{tag}] {p} ({sz}KB): {body}')\n"
+      "full = f'Indexed {len(entries)}/{len(files)} input document(s):\\n' + '\\n'.join(entries)\n"
+      "try:\n"
+      "    with open(idx_path, 'w', encoding='utf-8') as fh:\n"
+      "        fh.write(full)\n"
+      "except Exception:\n"
+      "    pass\n"
+      "if len(full) > max_chars:\n"
+      "    print(full[:max_chars] + f'\\n[... truncated; full index saved at {idx_path} ...]')\n"
+      "else:\n"
+      "    print(full)\n"
   )
   b64 = base64.b64encode(py_code.encode("utf-8")).decode("ascii")
   return f"python3 -c \"import base64; exec(base64.b64decode('{b64}').decode('utf-8'))\""

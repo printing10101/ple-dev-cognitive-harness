@@ -840,9 +840,20 @@ async def solve(session):
       "find . -maxdepth 5 -type f 2>/dev/null | sort | head -n 120"
   )
   file_tree = tree_res.get("output", "").strip()
+  corpus_digest = ""
+  if cfg.enable_corpus_indexer:
+    idx_res = await session.exec(harness.build_corpus_index_cmd())
+    if idx_res.get("exit_code") == 0:
+      corpus_digest = idx_res.get("output", "").strip()
   plan_input = task
   if file_tree:
     plan_input = f"{task}\n\n## Workspace Files (auto-discovered)\n{file_tree}"
+  if corpus_digest:
+    plan_input += (
+        "\n\n## Deterministic Document Index (0-token pre-scan; full index at"
+        " /tmp/_ple_corpus_index.txt — inspect ALL [HIGH] addenda/submittals/"
+        f"memos/surveys so no governing constraint is missed)\n{corpus_digest}"
+    )
 
   plan = await agent(
       session,
@@ -860,7 +871,8 @@ async def solve(session):
   solver_hint = polarizer.solver_hint_for(domain)
   memory.record("plan_anchor", plan[:400], kind="anchor", pinned=True)
   await session.log(
-      f"ablation={cfg} domain={domain} mcp_tools={len(mcp.tools_map)} plan={plan[:800]}"
+      f"ablation={cfg} domain={domain} mcp_tools={len(mcp.tools_map)} "
+      f"indexed_chars={len(corpus_digest)} plan={plan[:800]}"
   )
 
   pinned_block = memory.format_context()
@@ -869,6 +881,11 @@ async def solve(session):
       f"## Plan\n{plan}\n\n## Domain Checklist ({domain})\n{checklist}\n\n"
       f"## Constraint-First Solver Strategy ({domain})\n{solver_hint}"
   )
+  if corpus_digest:
+    work_prompt += (
+        "\n\n## Deterministic Document Index (full index at /tmp/_ple_corpus_index.txt)\n"
+        f"{corpus_digest[:4500]}"
+    )
   if pinned_block:
     work_prompt += f"\n\n## {pinned_block}"
   work = conversation(
