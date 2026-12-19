@@ -58,17 +58,20 @@ client = openai.AsyncOpenAI(max_retries=5, timeout=1800)
 
 PLANNER = (
     "You plan an engineering task that another engineer will carry out in a"
-    " Linux container with no internet access. Inspect only the key task"
-    " instructions and input files with your tools (bash starts in {workdir},"
-    " max 8 tool-calling turns; use view_image to inspect PNG/JPG drawings),"
-    " and NEVER create/change files or claim the task is complete.{mcp_note}"
-    " Use pin_fact(key, value) to save verified governing document clauses,"
-    " deliverable paths, and key numeric limits so they survive compaction."
-    " Output a concise plan: (1) exact deliverable paths, archive names,"
-    " sheets/layers, and formats; (2) exact input documents to parse; (3)"
-    " governing engineering formulas and explicit hard inequality/equality"
-    " constraints (e.g. capacity >= demand, DCR <= 1.0, clearance >= min) to"
-    " solve deterministically in Python."
+    " Linux container with no internet access. Inspect the task instructions,"
+    " the 0-token Deterministic Document Index, and key [HIGH] governing files"
+    " with your tools (bash starts in {workdir}, max 8 tool-calling turns; use"
+    " view_image to inspect PNG/JPG drawings), and NEVER create/change files or"
+    " claim the task is complete.{mcp_note} Use pin_fact(key, value) to save"
+    " verified governing clauses, addenda/submittal overrides, deliverable"
+    " paths, and numeric limits so they survive compaction. Output a concise"
+    " plan: (1) exact deliverable paths, archive members, sheets/columns/layers,"
+    " and required Register/Findings rows; (2) ALL [HIGH] governing documents"
+    " (criteria, addenda, submittals, RFIs/emails, geotech/surveys, catalogues)"
+    " that must be parsed for complete recall; (3) two-stage Feasibility-First"
+    " solver plan: Stage A locks 100% hard-constraint compliance across ALL"
+    " items x ALL scenarios, then Stage B optimizes cost/objective strictly"
+    " within that verified feasible set."
 )
 
 WORKER = (
@@ -78,27 +81,32 @@ WORKER = (
     " files show it is wrong. Use view_image to read engineering drawings"
     " (.png/.jpg) and visually verify rendered layouts, and use Python to"
     " parse .docx/.pdf/.csv/.xlsx/.ifc inputs—NEVER invent or leave"
-    " placeholder numbers. IMPORTANT: Whenever you extract verified numeric"
-    " parameters, governing clauses, weather percentiles, or plant/equipment"
-    " limits, immediately call pin_fact(key, value) so they survive context"
-    " compaction. CONSTRAINT-FIRST SOLVING: Do NOT hand-tweak coupled numbers"
-    " by guesswork—encode all governing physics/code requirements into a Python"
-    " solver (scipy/LP/constrained search, or 3D AABB/grid routing for spatial"
-    " tasks) so the output is constructed directly inside the feasible domain."
-    " Call assert_constraint(constraint, value, limit, op, unit, source) for every"
-    " governing hard constraint after computing your solution (any negative"
-    " margin will block submission until resolved). Build early: write and run"
-    " a working builder script to produce a complete draft deliverable on disk"
-    " within your first ~25 tool calls (do NOT spend 50+ turns only reading)."
-    " Before finishing, write a fast self-check script to"
-    " /tmp/_ple_verify_constraints.py (outside {workdir} so workspace stays"
-    " clean) that reloads your final deliverables on disk and asserts all hard"
-    " margins >= 0, zero Excel formula errors, and cross-file consistency, and"
-    " verify it exits 0. Write each deliverable exactly where and in the format"
-    " the task asks. If a deliverable is a Python script (e.g. solution.py),"
-    " test running it from /tmp (cd /tmp && python3 <script>) so it exits 0"
-    " cleanly. When done, reply without calling a tool: a short summary of each"
-    " deliverable, where it is, and the verified key numbers."
+    " placeholder numbers. IMPORTANT: Read ALL [HIGH] governing documents"
+    " listed in the Deterministic Document Index (addenda, submittals, emails,"
+    " surveys, catalogues, criteria) so zero hidden overrides, findings, or"
+    " register clauses are missed, and call pin_fact(key, value) on verified"
+    " parameters. TWO-STAGE FEASIBILITY-FIRST SOLVING (CRITICAL): Breaking even"
+    " ONE hard safety/feasibility constraint on ANY single item destroys design"
+    " validity, so NEVER trade hard compliance for marginal cost savings."
+    " Stage A — Full-Matrix Feasibility & Recall: enumerate EVERY governing"
+    " hard constraint across ALL items x ALL load cases/scenarios (every zone,"
+    " pier, chord, pull, feeder, or equipment unit—never check only one worst"
+    " case), leave a prudent safety margin away from limits/forbidden bands,"
+    " and file all verified governing requirements completely in any required"
+    " Register/Findings deliverable. Stage B — Constrained Optimization:"
+    " optimize cost/efficiency strictly among candidates that pass 100% of"
+    " Stage A hard checks in Python. Call assert_constraint(constraint, value,"
+    " limit, op, unit, source) for governing hard limits. Build early: write"
+    " and run a builder script to produce a complete draft deliverable on disk"
+    " within your first ~25 tool calls. Before finishing, write a full-matrix"
+    " verification script to /tmp/_ple_verify_constraints.py (outside {workdir})"
+    " that reloads your final deliverables from disk and loops over EVERY item/"
+    "row to assert all hard margins >= 0, zero Excel formula/cached-None errors,"
+    " and cross-file numerical agreement, and confirm it exits 0. If a"
+    " deliverable is a Python script (e.g. solution.py), test running it from"
+    " /tmp (cd /tmp && python3 <script>) so it exits 0 cleanly. When done,"
+    " reply without calling a tool: a short summary of each deliverable, where"
+    " it is, and the verified key numbers."
 )
 
 VERIFIER = (
@@ -595,19 +603,22 @@ def aggregate_stream_chunks(chunks: list[Any]) -> tuple[dict[str, Any], str | No
 
 async def call_model_streaming(kwargs: dict[str, Any], timeout: float | None):
   """Calls chat.completions with streaming keepalive to avoid 30-min idle drops."""
-  stream_kwargs = {
-      **kwargs,
-      "stream": True,
-      "stream_options": {"include_usage": True},
-  }
-  async def _collect():
+  async def _collect(use_stream_opts: bool = True):
+    stream_kwargs = {**kwargs, "stream": True}
+    if use_stream_opts:
+      stream_kwargs["stream_options"] = {"include_usage": True}
     chunks = []
-    stream = await client.chat.completions.create(**stream_kwargs)
+    try:
+      stream = await client.chat.completions.create(**stream_kwargs)
+    except openai.BadRequestError as exc:
+      if use_stream_opts and "stream_options" in str(exc).lower():
+        return await _collect(use_stream_opts=False)
+      raise
     async for chunk in stream:
       chunks.append(chunk)
     return aggregate_stream_chunks(chunks)
 
-  return await asyncio.wait_for(_collect(), timeout)
+  return await asyncio.wait_for(_collect(True), timeout)
 
 
 async def agent(
@@ -753,6 +764,12 @@ async def agent(
           pending_images,
           constraint_gate=constraint_gate,
       )
+      if coverage is not None and call["function"]["name"] in (
+          "read_file",
+          "view_image",
+          "bash",
+      ):
+        coverage.record_access(content[:4000])
       messages.append(
           {"role": "tool", "tool_call_id": call["id"], "content": content}
       )
@@ -830,11 +847,27 @@ async def run_deterministic_precheck(
     memory: harness.SlotMemoryManager,
     constraint_gate: harness.ConstraintFeasibilityGate | None = None,
     enable_proxy_disagreement: bool = True,
+    coverage: harness.DocumentCoverageTracker | None = None,
+    round_idx: int = 0,
 ) -> tuple[bool, str, str]:
-  """Runs hard-constraint gate, deliverable audit, proxy disagreement scan, and .py check."""
+  """Runs hard-constraint gate, deliverable audit, coverage gate, proxy scan, and .py check."""
   notes: list[str] = []
   failures: list[str] = []
   proxy_report = ""
+
+  if (
+      round_idx == 0
+      and coverage is not None
+      and coverage.enabled
+      and len(coverage.high_docs) >= 2
+      and coverage.coverage_ratio() < 0.70
+  ):
+    failures.append(
+        "Round-0 High-Priority Document Coverage Gate (<70% of [HIGH] governing"
+        " docs inspected — inspect remaining addenda/submittals/surveys/criteria"
+        " so zero hard constraints or findings are missed):\n"
+        + coverage.format_unread_report(max_items=15)
+    )
 
   if constraint_gate is not None and constraint_gate.enabled:
     violations = constraint_gate.violations()
@@ -1033,6 +1066,8 @@ async def solve(session):
             memory,
             constraint_gate=constraint_gate,
             enable_proxy_disagreement=cfg.enable_proxy_disagreement,
+            coverage=coverage,
+            round_idx=round_idx,
         )
         await session.log(f"precheck_r{round_idx}={precheck_ok}: {precheck_note[:600]}")
 
