@@ -564,6 +564,7 @@ async def agent(
     final: bool = False,
     max_turns: int | None = None,
     constraint_gate: harness.ConstraintFeasibilityGate | None = None,
+    stagnation: harness.SequentialStagnationDetector | None = None,
 ):
   nudges, head, waits, turn_idx = 0, "", iter(RETRY_WAITS), 0
   warned_budget = False
@@ -572,7 +573,10 @@ async def agent(
     turn_idx += 1
     left = session.time_left()
     turn_cap_hit = max_turns is not None and turn_idx >= max_turns
-    token_cap_hit = gate is not None and gate.token_budget_exhausted(0.95)
+    token_cap_hit = gate is not None and (
+        gate.token_budget_exhausted(0.95)
+        or not gate.shadow_reserve_ok(reserve_turns=3)
+    )
     wrap_up = turn_cap_hit or token_cap_hit or (left is not None and left < until)
     if (
         not wrap_up
@@ -677,6 +681,7 @@ async def agent(
     nudges, head = 0, ""
     messages.append(turn)
     pending_images: list[tuple[str, str]] = []
+    stagnation_alarm_msg = ""
     for call in turn["tool_calls"]:
       await session.log(
           f"{call['function']['name']} {call['function']['arguments'][:200]}"
@@ -692,11 +697,41 @@ async def agent(
       messages.append(
           {"role": "tool", "tool_call_id": call["id"], "content": content}
       )
+      if stagnation is not None and not stagnation_alarm_msg:
+        fn_name = call["function"]["name"]
+        sig = f"{fn_name}:{call['function']['arguments'][:80]}"
+        is_err = (
+            content.startswith("error:")
+            or (
+                content.startswith("exit code ")
+                and not content.startswith("exit code 0\n")
+            )
+            or "[VIOLATION]" in content
+        )
+        is_prog = fn_name in ("write_file", "pin_fact") or "[PASS]" in content
+        alarm, alarm_msg = stagnation.observe(
+            sig, is_error=is_err, is_progress=is_prog
+        )
+        if alarm:
+          stagnation_alarm_msg = alarm_msg
     if left is not None and isinstance(messages[-1].get("content"), str):
       messages[-1]["content"] += (
           f"\n[{int((session.time_left() - until) // 60)} minutes left for this"
           " step]"
       )
+    if stagnation_alarm_msg:
+      await session.log(stagnation_alarm_msg)
+      memory.on_changepoint(reason="sr_stagnation_alarm")
+      messages.append({
+          "role": "user",
+          "content": (
+              f"[Stagnation Detector: {stagnation_alarm_msg}] You appear stuck"
+              " in repeated reads or errors. Stop retrying the same step;"
+              " inspect /tmp/_ple_corpus_index.txt if needed and pivot to"
+              " writing/running a clean deterministic Python solver to generate"
+              " a feasible deliverable now."
+          ),
+      })
     if pending_images:
       blocks: list[dict[str, Any]] = [
           {
@@ -735,10 +770,12 @@ async def run_deterministic_precheck(
     session,
     memory: harness.SlotMemoryManager,
     constraint_gate: harness.ConstraintFeasibilityGate | None = None,
-) -> tuple[bool, str]:
-  """Runs hard-constraint feasibility gate, deliverable audit, and isolated .py check."""
+    enable_proxy_disagreement: bool = True,
+) -> tuple[bool, str, str]:
+  """Runs hard-constraint gate, deliverable audit, proxy disagreement scan, and .py check."""
   notes: list[str] = []
   failures: list[str] = []
+  proxy_report = ""
 
   if constraint_gate is not None and constraint_gate.enabled:
     violations = constraint_gate.violations()
@@ -797,11 +834,19 @@ async def run_deterministic_precheck(
     else:
       notes.append(f"Isolated .py precheck PASSED ({len(resolved)} script(s))")
 
+  if enable_proxy_disagreement:
+    proxy_res = await session.exec(harness.build_proxy_disagreement_cmd())
+    if proxy_res.get("exit_code") == 0:
+      out = (proxy_res.get("output") or "").strip()
+      if out and out != "PROXY_DISAGREEMENTS: none":
+        proxy_report = out[:2500]
+        notes.append("Proxy Disagreement Scan surfaced targeted verifier items")
+
   if failures:
     msg = "\n\n".join(failures)
     memory.record("precheck_fail", msg[:400], kind="diagnostic")
-    return False, msg
-  return True, "; ".join(notes) or "no deliverable checks needed"
+    return False, msg, proxy_report
+  return True, "; ".join(notes) or "no deliverable checks needed", proxy_report
 
 
 async def solve(session):
@@ -822,6 +867,9 @@ async def solve(session):
   polarizer = harness.DomainPolarizer(enabled=cfg.enable_domain_polarization)
   constraint_gate = harness.ConstraintFeasibilityGate(
       enabled=cfg.enable_constraint_gate
+  )
+  stagnation = harness.SequentialStagnationDetector(
+      enabled=cfg.enable_stagnation_detector
   )
 
   mcp = MCPRegistry(session)
@@ -902,6 +950,7 @@ async def solve(session):
       final=True,
       max_turns=110,
       constraint_gate=constraint_gate,
+      stagnation=stagnation,
   )
 
   left = session.time_left()
@@ -914,9 +963,13 @@ async def solve(session):
     for round_idx in range(pre_decision.max_fix_rounds + 1):
       precheck_ok = True
       precheck_note = ""
+      proxy_report = ""
       if cfg.enable_exec_precheck or cfg.enable_constraint_gate:
-        precheck_ok, precheck_note = await run_deterministic_precheck(
-            session, memory, constraint_gate=constraint_gate
+        precheck_ok, precheck_note, proxy_report = await run_deterministic_precheck(
+            session,
+            memory,
+            constraint_gate=constraint_gate,
+            enable_proxy_disagreement=cfg.enable_proxy_disagreement,
         )
         await session.log(f"precheck_r{round_idx}={precheck_ok}: {precheck_note[:600]}")
 
@@ -935,6 +988,11 @@ async def solve(session):
             f"\n\n## Deterministic Precheck\n{precheck_note}"
             f"\n\n## Plan\n{plan}\n\n## Engineer Summary\n{summary}"
         )
+        if proxy_report:
+          review += (
+              "\n\n## Proxy Disagreement Audit (Prioritize Verifying These Anomalies First)\n"
+              f"{proxy_report}"
+          )
         if cst_block:
           review += f"\n\n## {cst_block}"
         if mem_block:
@@ -992,7 +1050,8 @@ async def solve(session):
       f"harness_stats verify_calls={gate.verify_calls} fix_rounds={gate.fix_rounds} "
       f"in_tokens={gate.input_tokens_used} out_tokens={gate.output_tokens_used} "
       f"mem_evicted={memory.evicted_count} mem_resets={memory.reset_count} "
-      f"constraints={len(constraint_gate.records)} violations={len(constraint_gate.violations())}"
+      f"constraints={len(constraint_gate.records)} violations={len(constraint_gate.violations())} "
+      f"sr_alarms={stagnation.alarms}"
   )
   return summary or session.final_message
 

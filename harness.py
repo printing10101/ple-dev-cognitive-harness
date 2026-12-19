@@ -51,6 +51,12 @@ class AblationConfig:
   enable_corpus_indexer: bool = field(
       default_factory=lambda: _env_flag("PLE_ENABLE_CORPUS_INDEXER", True)
   )
+  enable_stagnation_detector: bool = field(
+      default_factory=lambda: _env_flag("PLE_ENABLE_STAGNATION_DETECTOR", True)
+  )
+  enable_proxy_disagreement: bool = field(
+      default_factory=lambda: _env_flag("PLE_ENABLE_PROXY_DISAGREEMENT", True)
+  )
   max_memory_slots: int = field(
       default_factory=lambda: int(os.environ.get("PLE_MAX_MEMORY_SLOTS", "24"))
   )
@@ -101,13 +107,25 @@ class BudgetGate:
     self.max_output_tokens = max_output_tokens
     self.input_tokens_used = 0
     self.output_tokens_used = 0
+    self.turns_completed = 0
     self.verify_calls = 0
     self.fix_rounds = 0
 
   def add_usage(self, prompt_tokens: int, completion_tokens: int) -> None:
-    """Accumulates token usage across all roles in a task."""
+    """Accumulates token usage and turn count across all roles in a task."""
     self.input_tokens_used += max(0, prompt_tokens)
     self.output_tokens_used += max(0, completion_tokens)
+    self.turns_completed += 1
+
+  def shadow_reserve_ok(self, reserve_turns: int = 8) -> bool:
+    """P06 v6.0 shadow reserve ledger: checks if budget covers N wrap-up turns."""
+    if not self.enabled or self.turns_completed < 4:
+      return True
+    avg_in = self.input_tokens_used / max(1, self.turns_completed)
+    avg_out = self.output_tokens_used / max(1, self.turns_completed)
+    proj_in = self.input_tokens_used + reserve_turns * avg_in
+    proj_out = self.output_tokens_used + reserve_turns * avg_out
+    return proj_in <= self.max_input_tokens and proj_out <= self.max_output_tokens
 
   def token_budget_exhausted(self, threshold: float = 1.0) -> bool:
     """Returns True if input or output token usage exceeds threshold * cap."""
@@ -217,13 +235,15 @@ class BudgetGate:
           reason=f"insufficient_fix_reserve({remaining_sec:.0f}s)",
           max_fix_rounds=max_rounds,
       )
-    if self.token_budget_exhausted(0.80):
+    if self.token_budget_exhausted(0.80) or not self.shadow_reserve_ok(
+        reserve_turns=10
+    ):
       return VerificationDecision(
           should_verify=False,
           should_fix=False,
           reason=(
               f"token_fix_cap(in={self.input_tokens_used},"
-              f"out={self.output_tokens_used})"
+              f"out={self.output_tokens_used},turns={self.turns_completed})"
           ),
           max_fix_rounds=max_rounds,
       )
@@ -712,6 +732,137 @@ def build_deliverable_audit_cmd(
   return f"python3 -c \"import base64; exec(base64.b64decode('{b64}').decode('utf-8'))\""
 
 
+class SequentialStagnationDetector:
+  """P03 v2.0 Shiryaev-Roberts e-detector for online stagnation/loop detection.
+
+  Maintains a sequential SR statistic R_t = (1 + R_{t-1}) * e_t over tool
+  outcomes (repeated signatures, tool errors, constraint violations vs
+  productive progress). When R_t >= threshold, fires a change-point alarm and
+  resets R_t to prevent multi-turn dead-end loops.
+  """
+
+  def __init__(self, *, enabled: bool = True, threshold: float = 18.0) -> None:
+    self.enabled = enabled
+    self.threshold = max(2.0, float(threshold))
+    self.sr_stat = 0.0
+    self.alarms = 0
+    self._recent_sigs: list[str] = []
+
+  def observe(
+      self,
+      signature: str,
+      *,
+      is_error: bool = False,
+      is_progress: bool = False,
+  ) -> tuple[bool, str]:
+    """Updates SR statistic and returns (alarm_triggered, diagnostic_note)."""
+    if not self.enabled:
+      return False, ""
+    sig = (signature or "").strip()[:120]
+    repeated = bool(sig and sig in self._recent_sigs[-4:])
+    if sig:
+      self._recent_sigs.append(sig)
+      if len(self._recent_sigs) > 12:
+        self._recent_sigs.pop(0)
+
+    if is_progress and not is_error and not repeated:
+      e_val = 0.40
+    elif is_error and repeated:
+      e_val = 2.60
+    elif repeated:
+      e_val = 2.10
+    elif is_error:
+      e_val = 1.80
+    else:
+      e_val = 0.70
+
+    self.sr_stat = min(1e6, (1.0 + self.sr_stat) * e_val)
+    if self.sr_stat >= self.threshold:
+      peak = self.sr_stat
+      self.sr_stat = 0.0
+      self.alarms += 1
+      return (
+          True,
+          f"SR stagnation alarm #{self.alarms} (R={peak:.1f}>={self.threshold:.1f}, "
+          f"repeated={repeated}, error={is_error})",
+      )
+    return False, ""
+
+
+def build_proxy_disagreement_cmd(max_items: int = 15) -> str:
+  """P11 proxy disagreement-triggered audit command (0-token).
+
+  Scans deliverable .xlsx (including inside .zip) and .csv/.json outputs for
+  high-risk proxy anomalies (uncached formula None values, placeholder tokens,
+  negative margins/capacities) and prints a prioritized Top-K disagreement list
+  for the bounded LLM Verifier to inspect directly.
+  """
+  py_code = (
+      "import io, os, re, zipfile\n"
+      f"max_items = {int(max_items)}\n"
+      "ph_re = re.compile(r'\\b(TBD|TODO|PLACEHOLDER|INSERT|XXX)\\b', re.I)\n"
+      "neg_hdr_re = re.compile(r'margin|capacity|clearance|allowable|cost|qty|quantity|count|ratio|safety', re.I)\n"
+      "findings = []\n"
+      "try:\n"
+      "    import openpyxl\n"
+      "except Exception:\n"
+      "    openpyxl = None\n"
+      "def scan_xlsx(data, label):\n"
+      "    if openpyxl is None: return\n"
+      "    try:\n"
+      "        wb_f = openpyxl.load_workbook(io.BytesIO(data), data_only=False)\n"
+      "        wb_v = openpyxl.load_workbook(io.BytesIO(data), data_only=True)\n"
+      "    except Exception:\n"
+      "        return\n"
+      "    for name in wb_f.sheetnames:\n"
+      "        ws_f, ws_v = wb_f[name], wb_v[name]\n"
+      "        uncached = 0\n"
+      "        headers = {}\n"
+      "        for r_idx, (rf, rv) in enumerate(zip(ws_f.iter_rows(max_row=250, values_only=True), ws_v.iter_rows(max_row=250, values_only=True)), 1):\n"
+      "            if r_idx <= 3:\n"
+      "                for c_idx, v in enumerate(rv):\n"
+      "                    if isinstance(v, str) and v.strip():\n"
+      "                        headers[c_idx] = v.strip()[:40]\n"
+      "            for c_idx, (cf, cv) in enumerate(zip(rf, rv)):\n"
+      "                if isinstance(cf, str) and cf.startswith('=') and cv is None:\n"
+      "                    uncached += 1\n"
+      "                if isinstance(cv, str) and ph_re.search(cv):\n"
+      "                    findings.append(f'[PLACEHOLDER] {label}:{name}!R{r_idx}C{c_idx+1}={cv[:40]!r}')\n"
+      "                elif isinstance(cv, (int, float)) and cv < 0 and c_idx in headers and neg_hdr_re.search(headers[c_idx]):\n"
+      "                    findings.append(f'[NEG_VALUE] {label}:{name}!R{r_idx} ({headers[c_idx]})={cv:g}')\n"
+      "                if len(findings) >= max_items * 2:\n"
+      "                    break\n"
+      "        if uncached > 0:\n"
+      "            findings.append(f'[UNCACHED_FORMULA] {label}:{name} has {uncached} formula cell(s) with cached value None (re-evaluate or write values)')\n"
+      "for root, dirs, files in os.walk('.'):\n"
+      "    dirs[:] = [d for d in dirs if not d.startswith('.') and d not in ('venv', '__pycache__', 'node_modules')]\n"
+      "    rel_root = os.path.relpath(root, '.')\n"
+      "    if 'output' not in rel_root.lower() and rel_root != '.': continue\n"
+      "    for fn in sorted(files):\n"
+      "        p = os.path.join(root, fn)\n"
+      "        low = fn.lower()\n"
+      "        if low.endswith('.zip'):\n"
+      "            try:\n"
+      "                with zipfile.ZipFile(p) as zf:\n"
+      "                    for nm in zf.namelist():\n"
+      "                        if nm.lower().endswith('.xlsx'):\n"
+      "                            scan_xlsx(zf.read(nm), f'{p}!{nm}')\n"
+      "            except Exception:\n"
+      "                pass\n"
+      "        elif low.endswith('.xlsx') and ('output' in rel_root.lower() or 'submission' in low):\n"
+      "            try:\n"
+      "                with open(p, 'rb') as fh: scan_xlsx(fh.read(), p)\n"
+      "            except Exception:\n"
+      "                pass\n"
+      "if findings:\n"
+      "    print('PROXY_DISAGREEMENTS (' + str(len(findings)) + '):\\n' + '\\n'.join(findings[:max_items]))\n"
+      "else:\n"
+      "    print('PROXY_DISAGREEMENTS: none')\n"
+  )
+  b64 = base64.b64encode(py_code.encode("utf-8")).decode("ascii")
+  return f"python3 -c \"import base64; exec(base64.b64decode('{b64}').decode('utf-8'))\""
+
+
 def build_corpus_index_cmd(
     index_path: str = "/tmp/_ple_corpus_index.txt",
     max_digest_chars: int = 6500,
@@ -812,6 +963,137 @@ def build_corpus_index_cmd(
       "    print(full[:max_chars] + f'\\n[... truncated; full index saved at {idx_path} ...]')\n"
       "else:\n"
       "    print(full)\n"
+  )
+  b64 = base64.b64encode(py_code.encode("utf-8")).decode("ascii")
+  return f"python3 -c \"import base64; exec(base64.b64decode('{b64}').decode('utf-8'))\""
+
+
+class SequentialStagnationDetector:
+  """P03 v2.0 Shiryaev-Roberts e-detector for online stagnation/loop detection.
+
+  Maintains a sequential SR statistic R_t = (1 + R_{t-1}) * e_t over tool
+  outcomes (repeated signatures, tool errors, constraint violations vs
+  productive progress). When R_t >= threshold, fires a change-point alarm and
+  resets R_t to prevent multi-turn dead-end loops.
+  """
+
+  def __init__(self, *, enabled: bool = True, threshold: float = 18.0) -> None:
+    self.enabled = enabled
+    self.threshold = max(2.0, float(threshold))
+    self.sr_stat = 0.0
+    self.alarms = 0
+    self._recent_sigs: list[str] = []
+
+  def observe(
+      self,
+      signature: str,
+      *,
+      is_error: bool = False,
+      is_progress: bool = False,
+  ) -> tuple[bool, str]:
+    """Updates SR statistic and returns (alarm_triggered, diagnostic_note)."""
+    if not self.enabled:
+      return False, ""
+    sig = (signature or "").strip()[:120]
+    repeated = bool(sig and sig in self._recent_sigs[-4:])
+    if sig:
+      self._recent_sigs.append(sig)
+      if len(self._recent_sigs) > 12:
+        self._recent_sigs.pop(0)
+
+    if is_progress and not is_error and not repeated:
+      e_val = 0.40
+    elif is_error and repeated:
+      e_val = 2.60
+    elif repeated:
+      e_val = 2.10
+    elif is_error:
+      e_val = 1.80
+    else:
+      e_val = 0.70
+
+    self.sr_stat = min(1e6, (1.0 + self.sr_stat) * e_val)
+    if self.sr_stat >= self.threshold:
+      peak = self.sr_stat
+      self.sr_stat = 0.0
+      self.alarms += 1
+      return (
+          True,
+          f"SR stagnation alarm #{self.alarms} (R={peak:.1f}>={self.threshold:.1f}, "
+          f"repeated={repeated}, error={is_error})",
+      )
+    return False, ""
+
+
+def build_proxy_disagreement_cmd(max_items: int = 15) -> str:
+  """P11 proxy disagreement-triggered audit command (0-token).
+
+  Scans deliverable .xlsx (including inside .zip) and .csv/.json outputs for
+  high-risk proxy anomalies (uncached formula None values, placeholder tokens,
+  negative margins/capacities) and prints a prioritized Top-K disagreement list
+  for the bounded LLM Verifier to inspect directly.
+  """
+  py_code = (
+      "import io, os, re, zipfile\n"
+      f"max_items = {int(max_items)}\n"
+      "ph_re = re.compile(r'\\b(TBD|TODO|PLACEHOLDER|INSERT|XXX)\\b', re.I)\n"
+      "neg_hdr_re = re.compile(r'margin|capacity|clearance|allowable|cost|qty|quantity|count|ratio|safety', re.I)\n"
+      "findings = []\n"
+      "try:\n"
+      "    import openpyxl\n"
+      "except Exception:\n"
+      "    openpyxl = None\n"
+      "def scan_xlsx(data, label):\n"
+      "    if openpyxl is None: return\n"
+      "    try:\n"
+      "        wb_f = openpyxl.load_workbook(io.BytesIO(data), data_only=False)\n"
+      "        wb_v = openpyxl.load_workbook(io.BytesIO(data), data_only=True)\n"
+      "    except Exception:\n"
+      "        return\n"
+      "    for name in wb_f.sheetnames:\n"
+      "        ws_f, ws_v = wb_f[name], wb_v[name]\n"
+      "        uncached = 0\n"
+      "        headers = {}\n"
+      "        for r_idx, (rf, rv) in enumerate(zip(ws_f.iter_rows(max_row=250, values_only=True), ws_v.iter_rows(max_row=250, values_only=True)), 1):\n"
+      "            if r_idx <= 3:\n"
+      "                for c_idx, v in enumerate(rv):\n"
+      "                    if isinstance(v, str) and v.strip():\n"
+      "                        headers[c_idx] = v.strip()[:40]\n"
+      "            for c_idx, (cf, cv) in enumerate(zip(rf, rv)):\n"
+      "                if isinstance(cf, str) and cf.startswith('=') and cv is None:\n"
+      "                    uncached += 1\n"
+      "                if isinstance(cv, str) and ph_re.search(cv):\n"
+      "                    findings.append(f'[PLACEHOLDER] {label}:{name}!R{r_idx}C{c_idx+1}={cv[:40]!r}')\n"
+      "                elif isinstance(cv, (int, float)) and cv < 0 and c_idx in headers and neg_hdr_re.search(headers[c_idx]):\n"
+      "                    findings.append(f'[NEG_VALUE] {label}:{name}!R{r_idx} ({headers[c_idx]})={cv:g}')\n"
+      "                if len(findings) >= max_items * 2:\n"
+      "                    break\n"
+      "        if uncached > 0:\n"
+      "            findings.append(f'[UNCACHED_FORMULA] {label}:{name} has {uncached} formula cell(s) with cached value None (re-evaluate or write values)')\n"
+      "for root, dirs, files in os.walk('.'):\n"
+      "    dirs[:] = [d for d in dirs if not d.startswith('.') and d not in ('venv', '__pycache__', 'node_modules')]\n"
+      "    rel_root = os.path.relpath(root, '.')\n"
+      "    if 'output' not in rel_root.lower() and rel_root != '.': continue\n"
+      "    for fn in sorted(files):\n"
+      "        p = os.path.join(root, fn)\n"
+      "        low = fn.lower()\n"
+      "        if low.endswith('.zip'):\n"
+      "            try:\n"
+      "                with zipfile.ZipFile(p) as zf:\n"
+      "                    for nm in zf.namelist():\n"
+      "                        if nm.lower().endswith('.xlsx'):\n"
+      "                            scan_xlsx(zf.read(nm), f'{p}!{nm}')\n"
+      "            except Exception:\n"
+      "                pass\n"
+      "        elif low.endswith('.xlsx') and ('output' in rel_root.lower() or 'submission' in low):\n"
+      "            try:\n"
+      "                with open(p, 'rb') as fh: scan_xlsx(fh.read(), p)\n"
+      "            except Exception:\n"
+      "                pass\n"
+      "if findings:\n"
+      "    print('PROXY_DISAGREEMENTS (' + str(len(findings)) + '):\\n' + '\\n'.join(findings[:max_items]))\n"
+      "else:\n"
+      "    print('PROXY_DISAGREEMENTS: none')\n"
   )
   b64 = base64.b64encode(py_code.encode("utf-8")).decode("ascii")
   return f"python3 -c \"import base64; exec(base64.b64decode('{b64}').decode('utf-8'))\""

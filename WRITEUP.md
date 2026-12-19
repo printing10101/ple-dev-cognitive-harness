@@ -13,7 +13,7 @@ Solving real-world physical engineering tasks in **Physical-Engineering's Last E
 1. **Unbounded "Unsigned-Anxiety" Token Blowups**: Without resource-aware verification gating, agents repeatedly re-read 60–90 project files and iterate on minor wording tweaks, blowing past 95M+ input tokens on a single task.
 2. **Soft-Prompting Collapse on Hard Physical Constraints & Hidden Addenda**: Asking an LLM via natural-language prompts to respect coupled engineering limits (demand-to-capacity ratios, thermal/hydraulic balance, cable jam ratios, 3D MEP clearance) leads to "fix-one-break-another" oscillations (`hard_pass_rate = 0.0`) and missed governing clauses buried in submittals, geotech surveys, or addenda.
 
-To address both failure modes on the **performance–cost Pareto frontier**, we built `dev-cognitive-harness`—a lightweight, Apache-2.0 autonomous harness combining five **toggleable, single-variable-ablatable mechanisms** (Figure 1).
+To address both failure modes on the **performance–cost Pareto frontier**, we built `dev-cognitive-harness`—a lightweight, Apache-2.0 autonomous harness combining seven **toggleable, single-variable-ablatable mechanisms** (Figure 1).
 
 ![Architecture Diagram](docs/figures/fig1_architecture.png)
 
@@ -37,8 +37,14 @@ Inspired by exact feasible-subspace projection in computational geometry, we rep
 ### 2.4 Bounded Slot Memory with Apoptosis & Change-Point Reset (`PLE_ENABLE_SLOT_MEMORY=1`)
 `SlotMemoryManager` maintains at most `PLE_MAX_MEMORY_SLOTS=24` structured slots. Verified engineering clauses, weather percentiles, cost caps, and passing constraints pinned via `pin_fact(key, value)` survive proactive history compaction (`COMPACT_AT_TOKENS=80000`, preserving the last 10 messages). Upon file rewrites or fix-round transitions (`on_changepoint`), stale diagnostic error slots are cleared to prevent anchor contamination. Multimodal drawing inspection (`view_image`) applies an analogous **image apoptosis** cap (`MAX_ACTIVE_IMAGES=3`).
 
-### 2.5 Paid Self-Monitoring & Reserve-Gated Verification (`PLE_ENABLE_BUDGET_GATE=1`)
-`BudgetGate` tracks cumulative input/output tokens and remaining wall-clock reserve, enforcing hard per-task ceilings (`25M` input / `400K` output tokens) and gating Verifier/Fix cycles (up to 3 rounds) on time reserve ratio and diagnostic gap severity (requiring severity $\ge 0.40$ for rounds 2+).
+### 2.5 Paid Self-Monitoring & Shadow Reserve Ledger (`PLE_ENABLE_BUDGET_GATE=1`)
+`BudgetGate` tracks per-turn token burn, cumulative tokens (`25M` input / `400K` output ceilings), and remaining wall-clock reserve via a dynamic **shadow reserve ledger** (`shadow_reserve_ok`), protecting wrap-up turns so tasks never exhaust budget mid-edit while gating Verifier/Fix cycles (up to 3 rounds) on reserve ratio and gap severity ($\ge 0.40$ for rounds 2+).
+
+### 2.6 Sequential Shiryaev-Roberts Stagnation Detector (`PLE_ENABLE_STAGNATION_DETECTOR=1`)
+To catch silent dead-end loops (repeated reads or recurring tool errors) before they waste 30+ turns, `SequentialStagnationDetector` runs an online Shiryaev-Roberts recursion ($R_t = (1 + R_{t-1}) e_t$). When $R_t \ge 18$, it resets $R_t$, invokes `memory.on_changepoint()`, and pivots the worker directly to deterministic solver construction.
+
+### 2.7 Proxy Disagreement-Triggered Verification (`PLE_ENABLE_PROXY_DISAGREEMENT=1`)
+Under a 12-turn Verifier budget, blindly inspecting 11-sheet workbooks leads to incomplete audits. Before invoking the LLM Verifier, a 0-token proxy scans deliverable `.xlsx`/`.zip` files for uncached formula `None` values, placeholder tokens, and negative margin/capacity cells, feeding a prioritized Top-K disagreement list straight to `VERIFIER`.
 
 ---
 
@@ -92,5 +98,5 @@ Decomposing our measured deterministic runs exposes a sharp, actionable pattern 
 
 ## 6. Verification & Reproducibility
 
-- **Unit & Subprocess Tests (`6/6` passing)**: Verified `BudgetGate` reserve/token gating, `SlotMemoryManager` apoptosis and change-point reset, `DomainPolarizer` classification, `ConstraintFeasibilityGate` margin assertions, isolated `/tmp` execution, and real subprocess execution of both `build_deliverable_audit_cmd()` and `build_corpus_index_cmd()`.
+- **Unit & Subprocess Tests (`7/7` passing)**: Verified `BudgetGate` reserve/shadow-ledger gating, `SlotMemoryManager` apoptosis and change-point reset, `DomainPolarizer` classification, `ConstraintFeasibilityGate` margin assertions, `SequentialStagnationDetector` SR alarms, isolated `/tmp` execution, and real subprocess execution of `build_deliverable_audit_cmd()`, `build_corpus_index_cmd()`, and `build_proxy_disagreement_cmd()`.
 - **Clean Packaging & Security**: All API keys remain strictly outside the repository; `submission.yaml` declares `google-cloud/gemini-4-neon` with zero credentials, full MCP tool bridging (`MCPRegistry`), and single-variable ablation switches for reproducible post-competition analysis.
