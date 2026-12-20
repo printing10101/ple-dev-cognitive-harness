@@ -8,6 +8,7 @@ execution pre-check, and task MCP server integration.
 
 import asyncio
 import base64
+import hashlib
 import json
 import os
 import re
@@ -775,7 +776,9 @@ async def agent(
       )
       if stagnation is not None and not stagnation_alarm_msg:
         fn_name = call["function"]["name"]
-        sig = f"{fn_name}:{call['function']['arguments'][:80]}"
+        raw_args = call["function"]["arguments"] or ""
+        arg_hash = hashlib.md5(raw_args.encode("utf-8", "ignore")).hexdigest()[:12]
+        sig = f"{fn_name}:{arg_hash}"
         is_err = (
             content.startswith("error:")
             or (
